@@ -2,8 +2,10 @@ package replay
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 
 	"go.keploy.io/server/v3/pkg"
@@ -73,28 +75,384 @@ func (u *requestsUnread) set() map[string]bool {
 	return out
 }
 
-// sendFilter sends params to the agent (UpdateMockParams), and, of a filter
-// that opens a test case carrying its request (record's full round), notes
-// the agent's answer to that call (noteOpening): read is whether the answer
-// said the learn step took the request (pkg.TestCaseFilterSender, whose
-// answer is the call's own, whatever other filter is sent beside it). An
-// instrumentation that cannot tell took none.
-func (r *Replayer) sendFilter(ctx context.Context, params models.MockFilterParams) error {
-	if params.TestRequest == nil {
-		return r.instrumentation.UpdateMockParams(ctx, params)
+// absentNotAppliedState tracks whether an opening filter sent non-empty
+// AbsentPropagatedHeaders to an agent that did not acknowledge
+// X-Keploy-Absent-Propagated-Headers: applied (an older agent).
+type absentNotAppliedState struct {
+	mu      sync.Mutex
+	unacked bool
+	agent   string
+}
+
+func (s *absentNotAppliedState) reset() {
+	s.mu.Lock()
+	s.unacked, s.agent = false, ""
+	s.mu.Unlock()
+}
+
+func (s *absentNotAppliedState) note(agent string) {
+	s.mu.Lock()
+	s.unacked = true
+	if agent != "" {
+		s.agent = agent
 	}
-	read := false
+	s.mu.Unlock()
+}
+
+func (s *absentNotAppliedState) reason() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.unacked {
+		return ""
+	}
+	if s.agent != "" {
+		return "absent propagated-header rules not applied: agent " + s.agent + " predates them"
+	}
+	return "absent propagated-header rules not applied: agent predates them"
+}
+
+// absentHeaderNamesState tracks whether any /updatemockparams ack in the
+// current test set lacked X-Keploy-Absent-Header-Names: v1 (older agent).
+type absentHeaderNamesState struct {
+	mu          sync.Mutex
+	unsupported bool
+}
+
+func (s *absentHeaderNamesState) reset() {
+	s.mu.Lock()
+	s.unsupported = false
+	s.mu.Unlock()
+}
+
+func (s *absentHeaderNamesState) note(supported bool) {
+	if supported {
+		return
+	}
+	s.mu.Lock()
+	s.unsupported = true
+	s.mu.Unlock()
+}
+
+func (s *absentHeaderNamesState) isUnsupported() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unsupported
+}
+
+func hasRequestHeaderBucket(noise map[string]map[string][]string) bool {
+	for k, entries := range noise {
+		if strings.EqualFold(k, "requestheader") && len(entries) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldDrainExcusedAbsentHeaderNames reports whether this test can have
+// recorded absent-header-name excusals on the agent: either the opening filter
+// carried non-empty ExcusedAbsentHeaderNames, or a requestheader noise bucket
+// is configured globally or for testSetID. When neither is active, skipping
+// GET /agent/excusedabsentheaders avoids an extra HTTP round-trip per test on
+// the default path.
+func (r *Replayer) shouldDrainExcusedAbsentHeaderNames(testSetID string, open testOpening) bool {
+	if len(open.excusedAbsentNames) > 0 || open.tolerateAbsentHeaderKeys {
+		return true
+	}
+	if r == nil || r.config == nil {
+		return false
+	}
+	if hasRequestHeaderBucket(r.config.Test.GlobalNoise.Global) {
+		return true
+	}
+	if tsNoise, ok := r.config.Test.GlobalNoise.Testsets[testSetID]; ok && hasRequestHeaderBucket(tsNoise) {
+		return true
+	}
+	return false
+}
+
+func (r *Replayer) drainExcusedAbsentHeaderNamesForTest(ctx context.Context, testSetID, testName string, open testOpening) []models.ExcusedAbsentHeader {
+	if !r.instrument || r.noAgent || r.absentHeaderNames.isUnsupported() {
+		return nil
+	}
+	if !r.shouldDrainExcusedAbsentHeaderNames(testSetID, open) {
+		return nil
+	}
+	reader, ok := r.instrumentation.(pkg.ExcusedAbsentHeaderNamesReader)
+	if !ok {
+		return nil
+	}
+	excused, err := reader.DrainExcusedAbsentHeaderNames(ctx, testName)
+	if err != nil || len(excused) == 0 {
+		return nil
+	}
+	return excused
+}
+
+// absentExcusedState tracks per-set absent header reasons (from opening and
+// test-response providers) and excused test-response headers so
+// TestReport.ExcusedAbsentHeaders aggregates both served mocks and excused test
+// responses with their Rule and Reason.
+type absentExcusedState struct {
+	mu          sync.Mutex
+	reasons     map[string]AbsentHeaderReason
+	respByTest  map[string][]string
+	anonCounter int
+}
+
+func (s *absentExcusedState) reset() {
+	s.mu.Lock()
+	s.reasons = nil
+	s.respByTest = nil
+	s.anonCounter = 0
+	s.mu.Unlock()
+}
+
+func (s *absentExcusedState) recordReasons(m map[string]AbsentHeaderReason) {
+	if len(m) == 0 {
+		return
+	}
+	s.mu.Lock()
+	s.recordReasonsLocked(m)
+	s.mu.Unlock()
+}
+
+func (s *absentExcusedState) recordReasonsLocked(m map[string]AbsentHeaderReason) {
+	if len(m) == 0 {
+		return
+	}
+	if s.reasons == nil {
+		s.reasons = make(map[string]AbsentHeaderReason, len(m))
+	}
+	for k, r := range m {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "" {
+			continue
+		}
+		prev, exists := s.reasons[lk]
+		if !exists {
+			s.reasons[lk] = r
+			continue
+		}
+		if prev.Rule == "" && r.Rule != "" {
+			prev.Rule = r.Rule
+		}
+		if prev.Reason == "" && r.Reason != "" {
+			prev.Reason = r.Reason
+		}
+		s.reasons[lk] = prev
+	}
+}
+
+func (s *absentExcusedState) recordResponseExcused(testName string, excused map[string]struct{}, reasons map[string]AbsentHeaderReason) {
+	if len(excused) == 0 && len(reasons) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.recordReasonsLocked(reasons)
+	if len(excused) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(excused))
+	for k := range excused {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk != "" {
+			keys = append(keys, lk)
+		}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	sort.Strings(keys)
+	if s.respByTest == nil {
+		s.respByTest = make(map[string][]string)
+	}
+	slot := testName
+	if slot == "" {
+		s.anonCounter++
+		slot = fmt.Sprintf("#anon-%d", s.anonCounter)
+	}
+	s.respByTest[slot] = keys
+}
+
+func (s *absentExcusedState) clearResponseExcused(testName string) {
+	if testName == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.respByTest, testName)
+	s.mu.Unlock()
+}
+
+func (s *absentExcusedState) summarize(consumed map[string]models.MockState) []models.ExcusedAbsentHeaderSummary {
+	s.mu.Lock()
+	var respCopy map[string][]string
+	if len(s.respByTest) > 0 {
+		respCopy = make(map[string][]string, len(s.respByTest))
+		for k, v := range s.respByTest {
+			respCopy[k] = append([]string(nil), v...)
+		}
+	}
+	var reasonsCopy map[string]AbsentHeaderReason
+	if len(s.reasons) > 0 {
+		reasonsCopy = make(map[string]AbsentHeaderReason, len(s.reasons))
+		for k, v := range s.reasons {
+			reasonsCopy[k] = v
+		}
+	}
+	s.mu.Unlock()
+	return summarizeExcusedAbsentHeadersWithDetails(consumed, respCopy, reasonsCopy)
+}
+
+// summarizeExcusedAbsentHeaders aggregates ExcusedAbsentHeaders from the set's
+// consumed MockStates into a deterministic, name-sorted summary.
+func summarizeExcusedAbsentHeaders(consumed map[string]models.MockState) []models.ExcusedAbsentHeaderSummary {
+	return summarizeExcusedAbsentHeadersWithDetails(consumed, nil, nil)
+}
+
+// summarizeExcusedAbsentHeadersWithDetails aggregates ExcusedAbsentHeaders from
+// both served MockStates and excused test responses, attaching Rule and Reason
+// from reasons whenever present.
+func summarizeExcusedAbsentHeadersWithDetails(
+	consumed map[string]models.MockState,
+	respByTest map[string][]string,
+	reasons map[string]AbsentHeaderReason,
+) []models.ExcusedAbsentHeaderSummary {
+	if len(consumed) == 0 && len(respByTest) == 0 {
+		return nil
+	}
+	counts := make(map[string]int)
+	for _, st := range consumed {
+		for _, k := range st.ExcusedAbsentHeaders {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk == "" {
+				continue
+			}
+			counts[lk]++
+		}
+	}
+	for _, keys := range respByTest {
+		for _, k := range keys {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk == "" {
+				continue
+			}
+			counts[lk]++
+		}
+	}
+	if len(counts) == 0 {
+		return nil
+	}
+	out := make([]models.ExcusedAbsentHeaderSummary, 0, len(counts))
+	for name, calls := range counts {
+		entry := models.ExcusedAbsentHeaderSummary{Name: name, Calls: calls}
+		if r, ok := reasons[name]; ok {
+			entry.Rule = r.Rule
+			entry.Reason = r.Reason
+		}
+		out = append(out, entry)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// filterExcusedAbsentHeaderNames trims, lowercases, deduplicates, and filters
+// provider-supplied absent-header names before sending /updatemockparams,
+// dropping empty, malformed (!models.IsValidAbsentHeaderName), policy-refused
+// (!models.AllowsAbsentHeaderName), or over-budget names with a warning log
+// so one invalid name from a provider never 422-fails the test's filter update.
+func (r *Replayer) filterExcusedAbsentHeaderNames(testID string, names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	var kept []string
+	seen := make(map[string]struct{}, len(names))
+	totalBytes := 0
+	for _, raw := range names {
+		norm := strings.ToLower(strings.TrimSpace(raw))
+		if norm == "" || !models.IsValidAbsentHeaderName(norm) || !models.AllowsAbsentHeaderName(norm, nil) {
+			if r != nil && r.logger != nil {
+				loggedName := norm
+				if norm == "" || !models.IsValidAbsentHeaderName(norm) {
+					loggedName = "<malformed>"
+				}
+				r.logger.Warn("dropping invalid, disallowed, or empty excused absent header name before filter update",
+					zap.String("testCase", testID),
+					zap.String("header", loggedName))
+			}
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		if len(kept) >= models.MaxAbsentAgentHeaderCount || totalBytes+len(norm) > models.MaxAbsentTotalBytes {
+			if r != nil && r.logger != nil {
+				r.logger.Warn("dropping excused absent header name past filter budget before filter update",
+					zap.String("testCase", testID),
+					zap.String("header", norm))
+			}
+			continue
+		}
+		seen[norm] = struct{}{}
+		kept = append(kept, norm)
+		totalBytes += len(norm)
+	}
+	return kept
+}
+
+// sendFilter sends params to the agent (UpdateMockParams), and, whenever the
+// instrumentation implements pkg.FilterAckSender, reads the per-call response
+// acknowledgements (TestRequestRead, AbsentPropagatedApplied, and the
+// X-Keploy-Absent-Header-Names capability header on every filter ack).
+func (r *Replayer) sendFilter(ctx context.Context, params models.MockFilterParams) error {
+	if len(params.ExcusedAbsentHeaderNames) > 0 {
+		params.ExcusedAbsentHeaderNames = r.filterExcusedAbsentHeaderNames(params.OpenTestID, params.ExcusedAbsentHeaderNames)
+	}
+	wantReq := params.TestRequest != nil
+	if s, ok := r.instrumentation.(pkg.FilterAckSender); ok {
+		ack, err := s.SendFilterWithAck(ctx, params)
+		if err != nil {
+			return err
+		}
+		r.noteOpening(params, ack.TestRequestRead)
+		r.noteAbsentPropagatedAck(params, ack.AbsentPropagatedApplied)
+		r.absentHeaderNames.note(ack.AbsentHeaderNames)
+		return nil
+	}
 	var err error
-	if s, ok := r.instrumentation.(pkg.TestCaseFilterSender); ok {
-		read, err = s.SendTestCaseFilter(ctx, params)
+	var reqRead bool
+	if wantReq {
+		if s, ok := r.instrumentation.(pkg.TestCaseFilterSender); ok {
+			reqRead, err = s.SendTestCaseFilter(ctx, params)
+		} else {
+			err = r.instrumentation.UpdateMockParams(ctx, params)
+		}
 	} else {
 		err = r.instrumentation.UpdateMockParams(ctx, params)
 	}
 	if err != nil {
 		return err
 	}
-	r.noteOpening(params, read)
+	r.noteOpening(params, reqRead)
+	r.noteAbsentPropagatedAck(params, false)
+	if len(params.ExcusedAbsentHeaderNames) > 0 || params.TolerateAbsentHeaderKeys {
+		r.absentHeaderNames.note(false)
+	}
 	return nil
+}
+
+// noteAbsentPropagatedAck records when non-empty Rule 1 absent agent-header
+// rules were sent to an agent that did not acknowledge applying them.
+// Per-test ExcusedAbsentHeaderNames are tracked separately via
+// absentHeaderNames (TestReport.AbsentHeaderNamesUnsupported).
+func (r *Replayer) noteAbsentPropagatedAck(params models.MockFilterParams, applied bool) {
+	hasRule1 := len(params.AbsentPropagatedHeaders) > 0 ||
+		len(params.AbsentHopMintedHeaders) > 0 ||
+		len(params.AbsentMintedAgentKeys) > 0
+	if !hasRule1 || applied {
+		return
+	}
+	r.absentNotApplied.note(pkg.AgentVersionOf(r.instrumentation))
 }
 
 // noteOpening reads the agent's answer to params, a filter that opened a test

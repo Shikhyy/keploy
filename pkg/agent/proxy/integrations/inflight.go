@@ -106,7 +106,10 @@ type IdleMarker interface {
 // The parser marks once it has chosen the answer and consumed what answers
 // with it, and releases the mark before it writes the answer: from the release
 // to its next read its handler is not blocked reading, so a test's end waits
-// for the answer as for any other. The mark covers only the handler: bytes the
+// for the answer as for any other. A no-answer hold (such as an open-at-stop
+// HTTP/2 stream that holds until the application cancels or closes without
+// writing a response) marks idle across the hold and releases only when the
+// hold ends. The mark covers only the handler: bytes the
 // application sent meanwhile, and a request the parser holds (HoldRequest),
 // still keep the connection pending, so a parser that holds the request it
 // waits on releases that hold for the wait. The holder WithRequestHolder
@@ -120,6 +123,29 @@ type IdleMarker interface {
 func MarkIdle(ctx context.Context) (release func()) {
 	if m, ok := ctx.Value(requestHolderKey{}).(IdleMarker); ok && m != nil {
 		return m.MarkIdle()
+	}
+	return func() {}
+}
+
+// PastFINHolder is a connection whose handler can register a hold that
+// outlasts the application's FIN (such as an HTTP or SQS fault answer held
+// past FIN in case it was a half-close), so the proxy's teardown drain can
+// end that hold once the application has stopped.
+type PastFINHolder interface {
+	// HoldPastFIN registers cancel to end a hold past the application's FIN
+	// when the proxy drains the connection's close. If a drain has already
+	// begun for the connection, cancel is invoked immediately. The returned
+	// release unregisters cancel once the hold ends.
+	HoldPastFIN(cancel func()) (release func())
+}
+
+// HoldPastFIN registers cancel on ctx's connection holder (WithRequestHolder)
+// so that a teardown drain of the connection's close ends a hold past the
+// application's FIN instead of waiting for ctx. For a holder that is not a
+// PastFINHolder (or nil), it returns a no-op release.
+func HoldPastFIN(ctx context.Context, cancel func()) (release func()) {
+	if h, ok := ctx.Value(requestHolderKey{}).(PastFINHolder); ok && h != nil {
+		return h.HoldPastFIN(cancel)
 	}
 	return func() {}
 }

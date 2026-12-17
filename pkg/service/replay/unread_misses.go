@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg"
+	grpcMatcher "go.keploy.io/server/v3/pkg/matcher/grpc"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/templates"
@@ -88,7 +89,7 @@ func (r *Replayer) notJudgedSetIDs() []string {
 }
 
 // markNeverReady records that testSetID was not judged because its
-// application never got ready (proven switch): it ran no test.
+// application never got ready: it ran no test.
 func (r *Replayer) markNeverReady(testSetID string) {
 	r.notJudgedMu.Lock()
 	defer r.notJudgedMu.Unlock()
@@ -98,12 +99,52 @@ func (r *Replayer) markNeverReady(testSetID string) {
 	r.neverReadySets[testSetID] = true
 }
 
+// markNeverReadyReason records the honest not-ready reason for testSetID.
+func (r *Replayer) markNeverReadyReason(testSetID, reason string) {
+	if reason == "" {
+		return
+	}
+	r.notJudgedMu.Lock()
+	defer r.notJudgedMu.Unlock()
+	if r.neverReadyReasons == nil {
+		r.neverReadyReasons = map[string]string{}
+	}
+	r.neverReadyReasons[testSetID] = reason
+}
+
 // neverReady reports whether testSetID was not judged in this run because
 // its application never got ready.
 func (r *Replayer) neverReady(testSetID string) bool {
 	r.notJudgedMu.Lock()
 	defer r.notJudgedMu.Unlock()
 	return r.neverReadySets[testSetID]
+}
+
+// neverReadyReason returns the not-ready reason recorded for testSetID, or "".
+func (r *Replayer) neverReadyReason(testSetID string) string {
+	r.notJudgedMu.Lock()
+	defer r.notJudgedMu.Unlock()
+	return r.neverReadyReasons[testSetID]
+}
+
+func (r *Replayer) setKeptAppNeverReady(reason, addr string) {
+	r.notJudgedMu.Lock()
+	defer r.notJudgedMu.Unlock()
+	r.keptAppNeverReadyWhy = reason
+	r.keptAppNeverReadyAddr = addr
+}
+
+func (r *Replayer) clearKeptAppNeverReady() {
+	r.notJudgedMu.Lock()
+	defer r.notJudgedMu.Unlock()
+	r.keptAppNeverReadyWhy = ""
+	r.keptAppNeverReadyAddr = ""
+}
+
+func (r *Replayer) keptAppNeverReady() (string, string) {
+	r.notJudgedMu.Lock()
+	defer r.notJudgedMu.Unlock()
+	return r.keptAppNeverReadyWhy, r.keptAppNeverReadyAddr
 }
 
 // saysResultsUnread says whether a set's results that could not be read are
@@ -120,6 +161,7 @@ func (r *Replayer) forgetNotJudged(testSetID string) {
 	defer r.notJudgedMu.Unlock()
 	delete(r.notJudgedSets, testSetID)
 	delete(r.neverReadySets, testSetID)
+	delete(r.neverReadyReasons, testSetID)
 }
 
 // testsWithNoVerdict names the tests of results that have no verdict
@@ -370,7 +412,14 @@ func (r *Replayer) startFailedRow(run *templates.Run, sent, view *models.TestCas
 		}
 		exp := *view
 		exp.HTTPResp.Header = r.startHeaders(run, sent, view, got)
-		start := models.HTTPResp{StatusCode: got.StatusCode, StatusMessage: got.StatusMessage, Header: got.Header, Body: exp.HTTPResp.Body}
+		start := models.HTTPResp{
+			StatusCode:    got.StatusCode,
+			StatusMessage: got.StatusMessage,
+			Header:        got.Header,
+			Body:          exp.HTTPResp.Body,
+			BodyRaw:       exp.HTTPResp.BodyRaw,
+			BodyUndecoded: exp.HTTPResp.BodyUndecoded,
+		}
 		probe := start
 		if same, _ := r.compareHTTPResp(&exp, &probe, testSetID, false); same {
 			return nil, false
@@ -383,7 +432,14 @@ func (r *Replayer) startFailedRow(run *templates.Run, sent, view *models.TestCas
 		}
 		tr := row(result)
 		tr.Req = view.HTTPReq
-		tr.Res = models.HTTPResp{StatusCode: got.StatusCode, StatusMessage: got.StatusMessage, Header: got.Header, Body: got.Body}
+		tr.Res = models.HTTPResp{
+			StatusCode:    got.StatusCode,
+			StatusMessage: got.StatusMessage,
+			Header:        got.Header,
+			Body:          got.Body,
+			BodyRaw:       got.BodyRaw,
+			BodyUndecoded: got.BodyUndecoded,
+		}
 		return tr, true
 	case *models.GrpcResp:
 		if got == nil {
@@ -394,7 +450,7 @@ func (r *Replayer) startFailedRow(run *templates.Run, sent, view *models.TestCas
 		// The recording's status stands in with its trailers, a
 		// Trailers-Only answer's from its one header block, which the
 		// app's headers have just replaced.
-		start.Trailers = view.GrpcResp.TrailersAsRead()
+		start.Trailers = grpcMatcher.AsClientReads(view.GrpcResp.TrailersAsRead())
 		probe := start
 		if same, _ := r.compareGRPCResp(view, &probe, testSetID, false, true); same {
 			return nil, false

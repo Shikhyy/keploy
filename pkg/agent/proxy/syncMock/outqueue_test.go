@@ -352,8 +352,20 @@ func TestAControlFrameDoesNotOvertakeTheQueue(t *testing.T) {
 func TestANewChannelDecidesNothingUnderItsLock(t *testing.T) {
 	old := make(chan *models.Mock, 1)
 	old <- &models.Mock{Name: "filler"}
+	clk := &stall.ManualClock{}
 	m := New(nil)
-	m.outClock, m.outStall = &stall.ManualClock{}, time.Hour
+	m.outClock, m.outStall = clk, time.Hour
+	t.Cleanup(func() {
+		waitClockPending(t, clk)
+		clk.Advance(time.Hour)
+		deadline := time.Now().Add(5 * time.Second)
+		for m.OutQueued() && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if m.OutQueued() {
+			t.Errorf("abandoned lane still queued after stall give-up")
+		}
+	})
 	m.SetOutputChannel(old)
 	m.send(&models.Mock{Name: "a"}, "", nil) // the drainer's mock in hand
 	decided := make(chan struct{}, 1)
@@ -908,4 +920,108 @@ func TestARevokeOfAnEarlierChannelIsNotSentOnALaterOne(t *testing.T) {
 	if !m.trySendControlFrame(&models.Mock{Name: "revoke"}) {
 		t.Fatal("a revoke of the current channel's epoch was not sent")
 	}
+}
+
+func TestOutDrainedToClosesAfterSendDone(t *testing.T) {
+	var nilMgr *SyncMockManager
+	if ch := nilMgr.OutDrainedTo(make(chan *models.Mock)); ch != nil {
+		t.Fatalf("nil manager OutDrainedTo = %v, want nil", ch)
+	}
+	m := New(nil)
+	if ch := m.OutDrainedTo(nil); ch != nil {
+		t.Fatalf("nil channel OutDrainedTo = %v, want nil", ch)
+	}
+	out := make(chan *models.Mock)
+	m.SetOutputChannel(out)
+	t.Cleanup(func() {
+		drained := make(chan struct{})
+		go func() {
+			defer close(drained)
+			for range out {
+			}
+		}()
+		m.CloseOutChan()
+		<-drained
+	})
+	if ch := m.OutDrainedTo(out); ch != nil {
+		t.Fatalf("idle OutDrainedTo = %v, want nil", ch)
+	}
+
+	reqAt := time.Unix(6000, 0)
+	mk := &models.Mock{Name: "queued", Spec: models.MockSpec{ReqTimestampMock: reqAt}}
+	if drop := m.AddMock(mk); drop != MockTaken {
+		t.Fatalf("AddMock = %v, want MockTaken", drop)
+	}
+	drained := m.OutDrainedTo(out)
+	if drained == nil {
+		t.Fatal("OutDrainedTo returned nil while unbuffered send is queued")
+	}
+	select {
+	case <-drained:
+		t.Fatal("OutDrainedTo closed before the queued mock was received")
+	default:
+	}
+
+	select {
+	case got := <-out:
+		if got != mk {
+			t.Fatalf("received %v, want %v", got, mk)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("queued mock never delivered")
+	}
+	select {
+	case <-drained:
+	case <-time.After(10 * time.Second):
+		t.Fatal("OutDrainedTo did not close after the queued mock was delivered")
+	}
+	if ch := m.OutDrainedTo(out); ch != nil {
+		t.Fatalf("post-drain OutDrainedTo = %v, want nil", ch)
+	}
+	if why := m.handOnPendingBefore(reqAt.Add(time.Second)); why != "" {
+		t.Fatalf("after OutDrainedTo closed, handOnPendingBefore = %q, want empty", why)
+	}
+
+	// Replaced channel still draining in m.outOld is also observable.
+	t.Run("replaced_channel", func(t *testing.T) {
+		rm := New(nil)
+		oldOut := make(chan *models.Mock)
+		rm.SetOutputChannel(oldOut)
+		mk2 := &models.Mock{Name: "queued-old", Spec: models.MockSpec{ReqTimestampMock: reqAt}}
+		if drop := rm.AddMock(mk2); drop != MockTaken {
+			t.Fatalf("AddMock(mk2) = %v, want MockTaken", drop)
+		}
+		nextOut := make(chan *models.Mock, 1)
+		rm.SetOutputChannel(nextOut)
+		t.Cleanup(func() {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for range nextOut {
+				}
+			}()
+			rm.CloseOutChan()
+			<-done
+		})
+		oldDrained := rm.OutDrainedTo(oldOut)
+		if oldDrained == nil {
+			t.Fatal("OutDrainedTo returned nil for a replaced channel still draining")
+		}
+		select {
+		case got := <-oldOut:
+			if got != mk2 {
+				t.Fatalf("received %v on replaced channel, want %v", got, mk2)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("replaced channel mock never delivered")
+		}
+		select {
+		case <-oldDrained:
+		case <-time.After(10 * time.Second):
+			t.Fatal("OutDrainedTo did not close after replaced channel drained")
+		}
+		if ch := rm.OutDrainedTo(oldOut); ch != nil {
+			t.Fatalf("post-drain replaced OutDrainedTo = %v, want nil", ch)
+		}
+	})
 }

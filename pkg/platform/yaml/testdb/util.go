@@ -8,12 +8,14 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/matcher"
+	grpcMatcher "go.keploy.io/server/v3/pkg/matcher/grpc"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -46,11 +48,15 @@ func buildHTTPSchema(tc models.TestCase, logger *zap.Logger) models.HTTPSchema {
 			}
 			if len(noise) > 0 {
 				a[models.NoiseAssertion] = noise
+			} else {
+				// tc.Noise is the case's noise: one cleared there is not
+				// brought back from the assertion it was read with.
+				delete(a, models.NoiseAssertion)
 			}
 			return a
 		}(),
 	}
-	httpSchema.Metadata = specMetadata(tc.Description)
+	httpSchema.Metadata = specMetadata(tc)
 	return httpSchema
 }
 
@@ -129,31 +135,125 @@ func addTimeShapedNoise(tc models.TestCase, noise map[string][]string, logger *z
 	return noise
 }
 
+// piiNotes are the anchors that tell a reader what PII masking did to a test
+// case: the fields it put fakes in, and what it kept as recorded. They are
+// the only anchors a file keeps. The masking stamp is not one of them: it
+// signs the case as it was in memory, before the writer named it, so it would
+// never verify against the file.
+var piiNotes = []string{"keploy_pii_fields", "keploy_pii_unmasked"}
+
+// piiMaskedAnchor holds the masking stamp or, on a case masking emptied because
+// it could not be sure of it, piiBlanked. That one is a note as well: without
+// it nothing says why the case is empty.
+const (
+	piiMaskedAnchor = "keploy_pii_masked"
+	piiBlanked      = "blanked"
+)
+
 // specMetadata builds the spec-level Metadata map carrying the fields that
-// persist through the spec rather than the doc: the user-facing description.
-// Returns nil when there is nothing to carry, so specs without metadata keep
-// encoding byte-identically to before. The gRPC encoders pass description="" —
-// gRPC specs have never persisted a description and that stays unchanged.
-func specMetadata(description string) map[string]string {
-	if description == "" {
-		return nil
+// persist through the spec rather than the doc: the user-facing description
+// and the PII masking notes. Returns nil when there is nothing to carry, so
+// specs without metadata keep encoding byte-identically to before. HTTP and
+// gRPC specs carry it alike.
+func specMetadata(tc models.TestCase) map[string]string {
+	var md map[string]string
+	set := func(k, v string) {
+		if md == nil {
+			md = map[string]string{}
+		}
+		md[k] = v
 	}
-	return map[string]string{"description": description}
+	if tc.Description != "" {
+		set("description", tc.Description)
+	}
+	for _, k := range piiNotes {
+		if len(tc.Anchors[k]) == 0 {
+			continue
+		}
+		// JSON, not a separated list: a note names a field, and a field's
+		// name can hold any separator.
+		var b strings.Builder
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(false) // a person reads it in the file
+		if err := enc.Encode(tc.Anchors[k]); err == nil {
+			set(k, strings.TrimSuffix(b.String(), "\n"))
+		}
+	}
+	if slices.Equal(tc.Anchors[piiMaskedAnchor], []string{piiBlanked}) {
+		set(piiMaskedAnchor, piiBlanked)
+	}
+	return md
 }
 
-// buildGrpcSpec is the JSON-path counterpart of the gRPC branch in EncodeTestcase.
+// readSpecMetadata puts back on tc what specMetadata carried. A note that does
+// not parse (edited by hand) is kept as the text it is: it only informs, so it
+// must not fail the test case, and dropped, it was gone from the file the next
+// time the case was written.
+func readSpecMetadata(tc *models.TestCase, md map[string]string) {
+	tc.Description = md["description"]
+	set := func(k string, v []string) {
+		if tc.Anchors == nil {
+			tc.Anchors = map[string][]string{}
+		}
+		tc.Anchors[k] = v
+	}
+	for _, k := range piiNotes {
+		var list []string
+		if md[k] == "" {
+			continue
+		}
+		if err := json.Unmarshal([]byte(md[k]), &list); err != nil {
+			list = []string{md[k]}
+		}
+		if len(list) > 0 {
+			set(k, list)
+		}
+	}
+	if md[piiMaskedAnchor] == piiBlanked {
+		set(piiMaskedAnchor, []string{piiBlanked})
+	}
+}
+
+// buildGrpcSpec is the gRPC spec both encoders (YAML and JSON) write. A test
+// case written again (normalize, an edit, a re-record) keeps every assertion
+// it carries -- status_code, json_contains, header checks -- and its
+// description, as an HTTP one does: only noise is rebuilt from tc.Noise.
+//
+// With the proven switch off it gets the time-shaped noise an HTTP case gets
+// (addTimeShapedNoise): every response header, trailer and body field whose
+// value reads as a time (grpcMatcher.TimeShapedNoise). Under the switch it
+// gets none, for the reason addTimeShapedNoise gives.
 func buildGrpcSpec(tc models.TestCase) models.GrpcSpec {
 	noise := tc.Noise
+	if !provenswitch.On() {
+		if keys := grpcMatcher.TimeShapedNoise(tc.GrpcResp); len(keys) > 0 {
+			merged := make(map[string][]string, len(noise)+len(keys))
+			for k, v := range noise {
+				merged[k] = v
+			}
+			for _, k := range keys {
+				if _, set := merged[k]; !set {
+					merged[k] = []string{}
+				}
+			}
+			noise = merged
+		}
+	}
 	return models.GrpcSpec{
-		Metadata: specMetadata(""),
+		Metadata: specMetadata(tc),
 		GrpcReq:  tc.GrpcReq,
 		GrpcResp: tc.GrpcResp,
 		Created:  tc.Created,
 		AppPort:  tc.AppPort,
 		Assertions: func() map[models.AssertionType]interface{} {
 			a := map[models.AssertionType]interface{}{}
+			for k, v := range tc.Assertions {
+				a[k] = v
+			}
 			if len(noise) > 0 {
 				a[models.NoiseAssertion] = noise
+			} else {
+				delete(a, models.NoiseAssertion)
 			}
 			return a
 		}(),
@@ -475,10 +575,12 @@ func Decode(yamlTestcase *yaml.NetworkTrafficDoc, logger *zap.Logger) (*models.T
 			utils.LogError(logger, err, "failed to decode HTTP JSON spec")
 			return nil, err
 		}
+		pkg.NormalizeLegacyZstdReq(logger, &httpSpec.Request)
+		pkg.NormalizeLegacyZstdResp(logger, &httpSpec.Response)
 		tc.Created = httpSpec.Created
 		tc.HTTPReq = httpSpec.Request
 		tc.HTTPResp = httpSpec.Response
-		tc.Description = httpSpec.Metadata["description"]
+		readSpecMetadata(tc, httpSpec.Metadata)
 		tc.AppPort = httpSpec.AppPort
 
 		// single map-based loop for all assertions
@@ -517,6 +619,7 @@ func Decode(yamlTestcase *yaml.NetworkTrafficDoc, logger *zap.Logger) (*models.T
 		tc.GrpcReq = grpcSpec.GrpcReq
 		tc.GrpcResp = grpcSpec.GrpcResp
 		tc.AppPort = grpcSpec.AppPort
+		readSpecMetadata(tc, grpcSpec.Metadata)
 
 		for key, raw := range grpcSpec.Assertions {
 			tc.Assertions[key] = raw
@@ -578,10 +681,12 @@ func DecodeJSON(doc *yaml.NetworkTrafficDocJSON, logger *zap.Logger) (*models.Te
 			utils.LogError(logger, err, "failed to decode HTTP JSON spec")
 			return nil, err
 		}
+		pkg.NormalizeLegacyZstdReq(logger, &httpSpec.Request)
+		pkg.NormalizeLegacyZstdResp(logger, &httpSpec.Response)
 		tc.Created = httpSpec.Created
 		tc.HTTPReq = httpSpec.Request
 		tc.HTTPResp = httpSpec.Response
-		tc.Description = httpSpec.Metadata["description"]
+		readSpecMetadata(tc, httpSpec.Metadata)
 		tc.AppPort = httpSpec.AppPort
 		expandAssertionsJSON(tc, httpSpec.Assertions)
 
@@ -595,6 +700,7 @@ func DecodeJSON(doc *yaml.NetworkTrafficDocJSON, logger *zap.Logger) (*models.Te
 		tc.GrpcReq = grpcSpec.GrpcReq
 		tc.GrpcResp = grpcSpec.GrpcResp
 		tc.AppPort = grpcSpec.AppPort
+		readSpecMetadata(tc, grpcSpec.Metadata)
 		expandAssertionsJSON(tc, grpcSpec.Assertions)
 
 	default:
@@ -619,13 +725,19 @@ func expandAssertionsJSON(tc *models.TestCase, assertions map[models.AssertionTy
 		// Walk whichever map shape the unmarshaler produced.
 		walk := func(field string, inner interface{}) {
 			tc.Noise[field] = []string{}
-			arr, ok := inner.([]interface{})
-			if !ok {
-				return
-			}
-			for _, item := range arr {
-				if s, ok2 := item.(string); ok2 && s != "" {
-					tc.Noise[field] = append(tc.Noise[field], s)
+			switch arr := inner.(type) {
+			case []interface{}:
+				for _, item := range arr {
+					if s, ok2 := item.(string); ok2 && s != "" {
+						tc.Noise[field] = append(tc.Noise[field], s)
+					}
+				}
+			case []string:
+				// Given in Go, not read from a file.
+				for _, s := range arr {
+					if s != "" {
+						tc.Noise[field] = append(tc.Noise[field], s)
+					}
 				}
 			}
 		}
@@ -637,6 +749,16 @@ func expandAssertionsJSON(tc *models.TestCase, assertions map[models.AssertionTy
 		case map[string]interface{}:
 			for kt, inner := range noiseMap {
 				walk(kt, inner)
+			}
+		case map[string][]string:
+			// Given in Go (UpdateAssertions' caller), not read from a file.
+			for kt, inner := range noiseMap {
+				tc.Noise[kt] = []string{}
+				for _, v := range inner {
+					if v != "" {
+						tc.Noise[kt] = append(tc.Noise[kt], v)
+					}
+				}
 			}
 		}
 	}

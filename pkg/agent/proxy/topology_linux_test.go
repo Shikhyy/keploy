@@ -29,7 +29,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/agent/realdeps"
 	"go.keploy.io/server/v3/pkg/agent/starts"
@@ -115,7 +114,7 @@ func callTreeAs(t *testing.T, p *Proxy, dest *agent.NetworkAddress) (bool, strin
 	}
 	done := make(chan result, 1)
 	go func() {
-		served, outside, err := p.serveTreeListener(context.Background(), srv, dest, fmt.Sprintf("127.0.0.1:%d", port), "1")
+		served, outside, err := p.serveTreeListener(context.Background(), srv, dest, fmt.Sprintf("127.0.0.1:%d", port), "1", nil, treeListener{})
 		_ = srv.Close()
 		done <- result{served, outside, err}
 	}()
@@ -269,7 +268,7 @@ func sendTreeAs(ctx context.Context, t *testing.T, p *Proxy, dest *agent.Network
 	}
 	done := make(chan result, 1)
 	go func() {
-		served, _, err := p.serveTreeListener(ctx, srv, dest, fmt.Sprintf("127.0.0.1:%d", port), "7")
+		served, _, err := p.serveTreeListener(ctx, srv, dest, fmt.Sprintf("127.0.0.1:%d", port), "7", nil, treeListener{})
 		_ = srv.Close()
 		done <- result{served, err}
 	}()
@@ -688,13 +687,13 @@ func TestUnderTheSwitchACallNothingAnswersAndNoRecordingHasIsNotListed(t *testin
 	dest := &agent.NetworkAddress{Version: 4, Port: port, KernelPid: uint32(os.Getpid()), AgentNsPid: uint32(os.Getpid())}
 	_, srv := net.Pipe()
 	defer srv.Close()
-	served, outside, err := p.serveTreeListener(context.Background(), srv, dest, net.JoinHostPort(own.String(), fmt.Sprint(port)), "1")
+	served, outside, err := p.serveTreeListener(context.Background(), srv, dest, net.JoinHostPort(own.String(), fmt.Sprint(port)), "1", nil, treeListener{})
 	if served || err != nil || outside != nil {
 		t.Fatalf("want the mock path and no row, got served=%v outside=%+v err=%v", served, outside, err)
 	}
 	// The same call, recorded: mocked, so listed.
 	recorded.add([]*models.Mock{recordedPlainDep(port)})
-	served, outside, err = p.serveTreeListener(context.Background(), srv, dest, net.JoinHostPort(own.String(), fmt.Sprint(port)), "1")
+	served, outside, err = p.serveTreeListener(context.Background(), srv, dest, net.JoinHostPort(own.String(), fmt.Sprint(port)), "1", nil, treeListener{})
 	if served || err != nil || outside == nil || outside.Addr != net.JoinHostPort(own.String(), fmt.Sprint(port)) {
 		t.Fatalf("want the mock path and the row, got served=%v outside=%+v err=%v", served, outside, err)
 	}
@@ -885,6 +884,7 @@ func TestHandleConnectionListsAMockedLocalDestinationOnlyWhenItIsMocked(t *testi
 			// The run's tree is another process's, so this test process's
 			// listener is outside it.
 			cfg.Agent.ClientNSPID = uint32(hold(t).Process.Pid)
+			isolateGlobalSyncMock(t)
 			p := New(zap.NewNop(), fakeDestInfo{dest: ipv4Dest(t, upstream)}, cfg)
 			p.nsswitchData = []byte("preseeded-by-test") // see testProxy
 			sink := chanSink{mocked: make(chan models.MockedRow, 1)}
@@ -893,7 +893,6 @@ func TestHandleConnectionListsAMockedLocalDestinationOnlyWhenItIsMocked(t *testi
 				if err := p.Record(context.Background(), make(chan *models.Mock, 16), models.OutgoingOptions{DisableMysqlAutoDetect: true}); err != nil {
 					t.Fatal(err)
 				}
-				t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 			} else if err := p.Mock(context.Background(), models.OutgoingOptions{Mocking: true}); err != nil {
 				t.Fatal(err)
 			}
@@ -974,6 +973,7 @@ func TestHandleConnectionNeverListsARealDestinationMocked(t *testing.T) {
 			cfg.Agent.Mode = tc.mode
 			cfg.Agent.MockMode = true
 			cfg.Agent.ClientNSPID = uint32(hold(t).Process.Pid)
+			isolateGlobalSyncMock(t)
 			p := New(zap.NewNop(), fakeDestInfo{dest: ipv4Dest(t, upstream)}, cfg)
 			p.nsswitchData = []byte("preseeded-by-test") // see testProxy
 			sink := chanSink{mocked: make(chan models.MockedRow, 1)}
@@ -985,7 +985,6 @@ func TestHandleConnectionNeverListsARealDestinationMocked(t *testing.T) {
 				if err := p.Record(context.Background(), make(chan *models.Mock, 16), models.OutgoingOptions{DisableMysqlAutoDetect: true}); err != nil {
 					t.Fatal(err)
 				}
-				t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 			} else if err := p.Mock(context.Background(), models.OutgoingOptions{Mocking: true}); err != nil {
 				t.Fatal(err)
 			}
@@ -1065,6 +1064,7 @@ func TestHandleConnectionNeverListsADestinationABypassRulePassesThroughMocked(t 
 			// The run's tree is another process's, so this test process's
 			// listener is outside it.
 			cfg.Agent.ClientNSPID = uint32(hold(t).Process.Pid)
+			isolateGlobalSyncMock(t)
 			p := New(zap.NewNop(), fakeDestInfo{dest: ipv4Dest(t, upstream)}, cfg)
 			p.nsswitchData = []byte("preseeded-by-test") // see testProxy
 			// A record looks at a greeting with the MySQL parser's probe.
@@ -1078,7 +1078,6 @@ func TestHandleConnectionNeverListsADestinationABypassRulePassesThroughMocked(t 
 				if err := p.Record(context.Background(), make(chan *models.Mock, 16), opts); err != nil {
 					t.Fatal(err)
 				}
-				t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 			} else {
 				opts.Mocking, opts.DisableMysqlAutoDetect = true, true
 				if err := p.Mock(context.Background(), opts); err != nil {
@@ -1530,6 +1529,7 @@ func bypassRecordProxyLogging(t *testing.T, addr string) (*Proxy, *observer.Obse
 	cfg.Agent.Mode = models.MODE_RECORD
 	cfg.Agent.MockMode = true
 	cfg.Agent.ClientNSPID = uint32(hold(t).Process.Pid)
+	isolateGlobalSyncMock(t)
 	core, logs := observer.New(zap.ErrorLevel)
 	p := New(zap.New(core), fakeDestInfo{dest: ipv4Dest(t, addr)}, cfg)
 	p.nsswitchData = []byte("preseeded-by-test") // see testProxy
@@ -1541,7 +1541,6 @@ func bypassRecordProxyLogging(t *testing.T, addr string) (*Proxy, *observer.Obse
 	if err := p.Record(context.Background(), make(chan *models.Mock, 16), opts); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	// The session's mock manager sweeps its pools on a ticker until it is
 	// closed: closed here, or each run leaves its sweeper behind.
 	t.Cleanup(func() { p.setMockManager(nil) })
@@ -1654,6 +1653,7 @@ func TestHandleConnectionListsAnHTTPConnectionABypassRulePassesThroughOnlyForACa
 			// The run's tree is another process's, so this test process's
 			// listener is outside it.
 			cfg.Agent.ClientNSPID = uint32(hold(t).Process.Pid)
+			isolateGlobalSyncMock(t)
 			p := New(zap.NewNop(), fakeDestInfo{dest: ipv4Dest(t, upstream)}, cfg)
 			p.nsswitchData = []byte("preseeded-by-test") // see testProxy
 			p.Integrations = map[integrations.IntegrationType]integrations.Integrations{
@@ -1671,7 +1671,6 @@ func TestHandleConnectionListsAnHTTPConnectionABypassRulePassesThroughOnlyForACa
 				if err := p.Record(context.Background(), make(chan *models.Mock, 16), opts); err != nil {
 					t.Fatal(err)
 				}
-				t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 			} else {
 				opts.Mocking = true
 				if err := p.Mock(context.Background(), opts); err != nil {

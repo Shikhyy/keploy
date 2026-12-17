@@ -154,16 +154,20 @@ type MockEntry struct {
 	// required. False, the default an entry without the key reads as, keeps
 	// a write's series required. Kept as Series is.
 	Unchanged bool `json:"unchanged,omitempty" yaml:"unchanged,omitempty" bson:"unchanged,omitempty"`
-	// Optional is, on an entry of a Series, that the rule which placed it
-	// serves the entry and never requires it, whatever it writes: keploy
-	// mock record saw the series' call once in the recording, which proves
-	// no period, so a run may end before the application makes the call
-	// (a timer whose first tick can fall after a shorter run's end).
-	// keploy mock replay serves the entry as any series' (an entry of a
-	// once series once in the run) and requires a series once per run only
-	// while one entry of it is neither Read, Unchanged nor Optional. False,
-	// the default an entry without the key reads as, keeps a write's series
-	// required. Kept as Series is.
+	// Optional says, on an entry of a Series or of the Worker scope, that
+	// replay serves the entry if the application makes its call and never
+	// requires it at the set's end. On a Series entry, keploy mock record saw
+	// the series' call once in the recording, which proves no period, so a run
+	// may end before the application makes the call (a timer whose first tick
+	// can fall after a shorter run's end); keploy mock replay serves the entry
+	// as any series' (an entry of a once series once in the run) and requires a
+	// series once per run only while one entry of it is neither Read, Unchanged
+	// nor Optional. On a Worker entry (such as a curated background mock or an
+	// out-of-window background consumer-loop call), replay keeps the entry
+	// staged in the worker scope from its Place on, serves it when called, and
+	// excludes it from the end-of-set worker scope wait. False, the default an
+	// entry without the key reads as, keeps the series or worker entry
+	// required. Kept on every rewrite.
 	Optional bool `json:"optional,omitempty" yaml:"optional,omitempty" bson:"optional,omitempty"`
 	// Due is, on an entry of a once Series, the bound of the application's
 	// timer that makes the series' call (keploy.yml mock.rules due on a
@@ -213,6 +217,13 @@ type MockEntry struct {
 // whose judging enables them (replay.RegisterS12Serving), under the proven
 // switch. Every other set keeps today's rules (the compatibility audit's B3).
 const RecordedWithS12Routing = "s12-routing"
+
+// RecordedWithRealClock is the Mapping.RecordedWith mark of a test set
+// captured while the test process ran on the real wall clock rather than
+// frozen time (for example, non-Go test runtimes on Windows). Readers and
+// replay paths use it to surface real-clock recording metadata and avoid
+// treating unfrozen test processes as clock-freeze failures.
+const RecordedWithRealClock = "real-clock"
 
 // MappingDoc is mappings.yaml's document, Mapping, by the name the proven-routing
 // contract gives it (MappingDoc.RecordedWith).
@@ -367,10 +378,12 @@ type Mapping struct {
 	// a mock no test lists.
 	Shared []MockEntry `json:"shared,omitempty" yaml:"shared,omitempty" bson:"shared,omitempty"`
 	// RecordedWith names, set-wide, what keploy record recorded the set with
-	// that changes how it is served: RecordedWithS12Routing for a set a
-	// proven-routing record wrote (routed at record, its background served by the background rules).
-	// keploy record writes it under the proven switch. Read and kept by each
-	// rewrite of mappings.yaml, whatever the switch, and by a writer that
+	// that changes how it is served or reported: RecordedWithS12Routing for a
+	// set a proven-routing record wrote (routed at record, its background
+	// served by the background rules), and RecordedWithRealClock for a set
+	// captured while the test process ran on the real clock rather than frozen
+	// time. keploy record writes it under the proven switch. Read and kept by
+	// each rewrite of mappings.yaml, whatever the switch, and by a writer that
 	// names none; omitted when empty, so a file without it is written as
 	// before. Only its use is under the switch.
 	RecordedWith []string `json:"recordedWith,omitempty" yaml:"recordedWith,omitempty" bson:"recorded_with,omitempty"`
@@ -381,6 +394,52 @@ type Mapping struct {
 	// set recorded with none. Read and kept by each rewrite, whatever the
 	// switch.
 	Rules string `json:"rules,omitempty" yaml:"rules,omitempty" bson:"rules,omitempty"`
+	// PropagatedHeaderStamp records whether the record-time propagated-header
+	// stamper completed for this set. Omitted when unstamped so pre-feature
+	// mappings files round-trip unchanged and older readers ignore it.
+	PropagatedHeaderStamp *PropagatedHeaderStamp `json:"propagatedHeaderStamp,omitempty" yaml:"propagatedHeaderStamp,omitempty" bson:"propagated_header_stamp,omitempty"`
+}
+
+// MetadataPropagatedHeaders is the Spec.Metadata key listing the sorted,
+// deduplicated, comma-separated lowercased names of outgoing headers that
+// matched an owner test's incoming request header value at record time.
+// Keys only; zero values are stored.
+const MetadataPropagatedHeaders = "propagated_headers"
+
+// MetadataHopMintedHeaders is the Spec.Metadata key listing the sorted,
+// deduplicated, comma-separated lowercased names of outgoing headers whose
+// recorded value matched the owner test's recorded response header value
+// (e.g. a routing header minted on this hop). Keys only; zero values are stored.
+const MetadataHopMintedHeaders = "hop_minted_headers"
+
+// MetadataUniversalAgentHeaders is the Spec.Metadata key listing the sorted,
+// deduplicated, comma-separated lowercased names of outgoing headers stamped
+// at record time as present on every recorded outgoing HTTP/HTTP2 call of the
+// pod while the agent ran. Keys only; zero values are stored.
+const MetadataUniversalAgentHeaders = "universal_agent_headers"
+
+// PropagatedHeaderStampStatusStamped is the PropagatedHeaderStamp.Status value
+// written when the post-record propagated-header stamper finishes cleanly.
+const PropagatedHeaderStampStatusStamped = "stamped"
+
+// PropagatedHeaderStamp is the per-set stamp marker written into Mapping when
+// the post-record propagated-header stamper completes. StampedAt is RFC3339
+// text so JSON, YAML, BSON, and SQL round-trips stay lossless across repos.
+type PropagatedHeaderStamp struct {
+	Status                string   `json:"status,omitempty" yaml:"status,omitempty" bson:"status,omitempty"`
+	StampedAt             string   `json:"stampedAt,omitempty" yaml:"stampedAt,omitempty" bson:"stamped_at,omitempty"`
+	MarkedMocks           int      `json:"markedMocks,omitempty" yaml:"markedMocks,omitempty" bson:"marked_mocks,omitempty"`
+	UniversalAgentHeaders []string `json:"universalAgentHeaders,omitempty" yaml:"universalAgentHeaders,omitempty" bson:"universal_agent_headers,omitempty"`
+}
+
+// Clone returns a deep copy of s, or nil when s is nil.
+func (s *PropagatedHeaderStamp) Clone() *PropagatedHeaderStamp {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	cp.UniversalAgentHeaders = slices.Clone(s.UniversalAgentHeaders)
+	return &cp
 }
 
 // Group is the concurrency group id names, nil when there is none.
@@ -503,6 +562,16 @@ func WorkerRuleReason(ruleID string) string { return WorkerRuleReasonPrefix + ru
 // worker-mock rule marked (WorkerRuleReasonPrefix).
 func IsWorkerRuleEntry(e MockEntry) bool { return strings.HasPrefix(e.Reason, WorkerRuleReasonPrefix) }
 
+// CuratedBackgroundRule is the MockEntry.Rule written by two-pass auto-replay
+// curation when a read-only mock consumed by a failing Pass-1 test is promoted
+// into the worker scope so surviving Pass-2 tests (and later replays) can reuse
+// it across test windows.
+const CuratedBackgroundRule = "curation-background"
+
+// IsCuratedBackgroundEntry reports whether e is a worker-scope entry promoted
+// by two-pass auto-replay curation (CuratedBackgroundRule).
+func IsCuratedBackgroundEntry(e MockEntry) bool { return e.Rule == CuratedBackgroundRule }
+
 // WorkerRuleMockNames is the names of m's worker-scope entries a user's rule
 // marked (IsWorkerRuleEntry), each once, in the scope's order; nil for none.
 func (m *Mapping) WorkerRuleMockNames() []string {
@@ -521,14 +590,86 @@ func (m *Mapping) WorkerRuleMockNames() []string {
 	return names
 }
 
+// CuratedBackgroundMockNames returns the names of m's worker-scope entries
+// promoted by two-pass auto-replay curation (IsCuratedBackgroundEntry) that
+// are not already user worker-rule entries, each once in the scope's order;
+// nil for none.
+func (m *Mapping) CuratedBackgroundMockNames() []string {
+	if m == nil {
+		return nil
+	}
+	var names []string
+	seen := map[string]bool{}
+	for _, e := range m.Worker {
+		if e.Name == "" || seen[e.Name] || IsWorkerRuleEntry(e) || !IsCuratedBackgroundEntry(e) {
+			continue
+		}
+		seen[e.Name] = true
+		names = append(names, e.Name)
+	}
+	return names
+}
+
+// SessionWorkerMockNames returns the names of m's worker-scope entries served
+// session-wide under default (non-proven) replay: user worker-mock rule marks
+// (IsWorkerRuleEntry) and two-pass curated background entries
+// (IsCuratedBackgroundEntry), each once in the scope's order; nil for none.
+// Plain recorded between-test entries (OutsideRequests miss-forgivers) are NOT
+// included here; they remain read-only BackgroundRecordings.
+func (m *Mapping) SessionWorkerMockNames() []string {
+	if m == nil {
+		return nil
+	}
+	var names []string
+	seen := map[string]bool{}
+	for _, e := range m.Worker {
+		if e.Name == "" || seen[e.Name] || (!IsWorkerRuleEntry(e) && !IsCuratedBackgroundEntry(e)) {
+			continue
+		}
+		seen[e.Name] = true
+		names = append(names, e.Name)
+	}
+	return names
+}
+
 // ServeAsSession moves the mocks named in names out of filtered, the per-test
 // pool, into unfiltered, the session pool, as copies stated and derived
 // session lifetime (TestModeInfo.Lifetime, LifetimeDerived), so every test of
 // the run can be answered by them, again and again, and none is charged with
-// them; a loader that derives lifetimes again leaves them so. The stored
-// mocks are not written (models.Mock.ShallowCopy). With no names the pools
-// are handed back as they are.
+// them; a loader that derives lifetimes again leaves them so. Mocks that
+// already carry LifetimeConnection keep LifetimeConnection and only gain
+// IsSessionMapped. The stored mocks are not written (models.Mock.ShallowCopy).
+// With no names the pools are handed back as they are.
 func ServeAsSession(filtered, unfiltered []*Mock, names []string) ([]*Mock, []*Mock) {
+	return serveAsSessionWhere(filtered, unfiltered, names, nil)
+}
+
+// ServeCuratedAsSession is ServeAsSession for two-pass curated-background
+// entries (CuratedBackgroundRule): it promotes or marks a named mock ONLY when
+// CanServeCuratedAsSession(m) holds (IsCuratedReadOnlyMock(m) &&
+// !IsMessageDelivery(m)). Any curated entry lacking the read-only marker (for
+// example POST, INSERT, MySQL writes, or Kafka OffsetCommit) or carrying a
+// broker message delivery (for example Kafka Fetch with records or SQS
+// ReceiveMessage with Messages) fails closed and remains untouched in its
+// original pool.
+func ServeCuratedAsSession(filtered, unfiltered []*Mock, names []string) ([]*Mock, []*Mock) {
+	return serveAsSessionWhere(filtered, unfiltered, names, CanServeCuratedAsSession)
+}
+
+// ServeWorkerScopeAsSession promotes user worker-rule entries unconditionally
+// (ServeAsSession) and two-pass curated-background entries only when read-only
+// and non-delivery (ServeCuratedAsSession).
+func ServeWorkerScopeAsSession(filtered, unfiltered []*Mock, workerRuleNames, curatedNames []string) ([]*Mock, []*Mock) {
+	if len(workerRuleNames) > 0 {
+		filtered, unfiltered = ServeAsSession(filtered, unfiltered, workerRuleNames)
+	}
+	if len(curatedNames) > 0 {
+		filtered, unfiltered = ServeCuratedAsSession(filtered, unfiltered, curatedNames)
+	}
+	return filtered, unfiltered
+}
+
+func serveAsSessionWhere(filtered, unfiltered []*Mock, names []string, allow func(*Mock) bool) ([]*Mock, []*Mock) {
 	if len(names) == 0 {
 		return filtered, unfiltered
 	}
@@ -536,15 +677,42 @@ func ServeAsSession(filtered, unfiltered []*Mock, names []string) ([]*Mock, []*M
 	for _, n := range names {
 		want[n] = true
 	}
+	// Preserve mapping-mode match preference (IsFiltered=true) once per set on
+	// matching mocks that already reside in unfiltered too, without repeating
+	// their names in every test's MockMapping. Connection-scoped mocks
+	// (LifetimeConnection) keep their connection lifetime and only gain
+	// IsSessionMapped.
+	var unfOut []*Mock
+	for i, m := range unfiltered {
+		if m != nil && want[m.Name] && (allow == nil || allow(m)) {
+			if unfOut == nil {
+				unfOut = make([]*Mock, len(unfiltered))
+				copy(unfOut, unfiltered)
+			}
+			c := m.ShallowCopy()
+			if c.TestModeInfo.Lifetime != LifetimeConnection {
+				c.TestModeInfo.Lifetime = LifetimeSession
+				c.TestModeInfo.LifetimeDerived = true
+			}
+			c.TestModeInfo.IsSessionMapped = true
+			unfOut[i] = c
+		}
+	}
+	if unfOut != nil {
+		unfiltered = unfOut
+	}
 	kept := make([]*Mock, 0, len(filtered))
 	for _, m := range filtered {
-		if m == nil || !want[m.Name] {
+		if m == nil || !want[m.Name] || (allow != nil && !allow(m)) {
 			kept = append(kept, m)
 			continue
 		}
 		c := m.ShallowCopy()
-		c.TestModeInfo.Lifetime = LifetimeSession
-		c.TestModeInfo.LifetimeDerived = true
+		if c.TestModeInfo.Lifetime != LifetimeConnection {
+			c.TestModeInfo.Lifetime = LifetimeSession
+			c.TestModeInfo.LifetimeDerived = true
+		}
+		c.TestModeInfo.IsSessionMapped = true
 		c.TestModeInfo.IsFiltered = false
 		unfiltered = append(unfiltered, c)
 	}

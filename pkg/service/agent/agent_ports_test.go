@@ -8,6 +8,7 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
+	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -177,5 +178,47 @@ func TestHookFailsOnATakenProxyPortAsATakenPort(t *testing.T) {
 		if !errors.Is(err, utils.ErrPortTaken) || !strings.Contains(err.Error(), "port 16789 is taken") {
 			t.Fatalf("%s: Hook = %v; want utils.ErrPortTaken, saying the proxy's port is taken", mode, err)
 		}
+	}
+}
+
+func TestAgentBoundProxyPorts(t *testing.T) {
+	var nilAgent *Agent
+	if p, d := nilAgent.BoundProxyPorts(); p != 0 || d != 0 {
+		t.Fatalf("nil agent BoundProxyPorts = (%d, %d), want (0, 0)", p, d)
+	}
+	if p, d := (&Agent{}).BoundProxyPorts(); p != 0 || d != 0 {
+		t.Fatalf("nil config BoundProxyPorts = (%d, %d), want (0, 0)", p, d)
+	}
+
+	cfg := &config.Config{ProxyPort: 16789, DNSPort: 26789}
+	a := &Agent{config: cfg}
+	if p, d := a.BoundProxyPorts(); p != 16789 || d != 26789 {
+		t.Fatalf("fallback root config BoundProxyPorts = (%d, %d), want (16789, 26789)", p, d)
+	}
+
+	cfg.Agent.ProxyPort, cfg.Agent.DnsPort = 61201, 61202
+	if p, d := a.BoundProxyPorts(); p != 61201 || d != 61202 {
+		t.Fatalf("agent config BoundProxyPorts = (%d, %d), want (61201, 61202)", p, d)
+	}
+}
+
+func TestAgentBoundProxyPorts_ObserveOnlyReturnsZero(t *testing.T) {
+	prevSkip := coreAgent.SkipProxyListener
+	prevCust := coreAgent.AgentInfoCustomizer
+	t.Cleanup(func() {
+		coreAgent.SkipProxyListener = prevSkip
+		coreAgent.AgentInfoCustomizer = prevCust
+	})
+
+	coreAgent.SkipProxyListener = true
+	coreAgent.AgentInfoCustomizer = func(info *structs.AgentInfo) {
+		info.Flags |= structs.FlagObserveOnly
+	}
+
+	cfg := &config.Config{ProxyPort: 16789, DNSPort: 26789}
+	cfg.Agent.ProxyPort, cfg.Agent.DnsPort = 61201, 61202
+	a := &Agent{config: cfg}
+	if p, d := a.BoundProxyPorts(); p != 0 || d != 0 {
+		t.Fatalf("observe-only BoundProxyPorts = (%d, %d), want (0, 0)", p, d)
 	}
 }

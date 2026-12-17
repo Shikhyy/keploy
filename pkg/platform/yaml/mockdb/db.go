@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -828,7 +829,7 @@ func (ys *MockYaml) persistLearnedLocked(ctx context.Context, testSetID, path, m
 		reading = pinned
 		fileLogger := ys.Logger.With(zap.String("mock_file", reader.Path()))
 		for {
-			doc, readErr, decodeErr := nextDoc(reader, fileLogger, true)
+			doc, readErr, decodeErr := nextDocForPersist(reader, fileLogger, withNoise)
 			if errors.Is(readErr, io.EOF) {
 				return pinned, lock, nil
 			}
@@ -878,6 +879,9 @@ func (ys *MockYaml) persistLearnedLocked(ctx context.Context, testSetID, path, m
 			movedTo = rw.offset()
 		}
 		if doc.verbatim {
+			if doc.fastSkipped {
+				total++
+			}
 			// Copied as read (see fileDoc.verbatim).
 			return rw.copyDoc(doc)
 		}
@@ -886,16 +890,12 @@ func (ys *MockYaml) persistLearnedLocked(ctx context.Context, testSetID, path, m
 			total++
 			changed = record(mock) || changed
 		}
-		if !changed && provenswitch.On() {
-			// Under the proven switch a document the learn step changes
-			// nothing of is copied as the file holds it, so a hand edit
-			// inside it (a note, a changed value, its own layout) stays as
-			// the hand made it: keploy mock record keeps the hand edits of
-			// what it does not record anew, and the learn step of its full
-			// round must not undo them. (The comment lines a file starts
-			// with are its header, which every write of the file writes
-			// anew.) With the switch off every mock is written anew, as
-			// before.
+		if !changed {
+			// A document the write-back changes nothing of is copied as the
+			// file holds it in all modes, preserving hand edits and avoiding
+			// unnecessary re-encoding of unchanged mocks. (The comment lines
+			// a file starts with are its header, which every write of the file
+			// writes anew.)
 			return rw.copyDoc(doc)
 		}
 		for _, mock := range doc.mocks {
@@ -968,10 +968,40 @@ func (p *PreparedMock) Dir() string { return p.mockPath }
 // first. It names mocks in the order it is called. An error is the insert's:
 // WritePrepared returns it.
 func (ys *MockYaml) PrepareMock(ctx context.Context, mock *models.Mock, testSetID string) *PreparedMock {
-	mock.Name = fmt.Sprint("mock-", ys.getNextID())
+	if mock == nil {
+		err := fmt.Errorf("%w: %w: mock is nil", models.ErrMockEncode, models.ErrMockMalformed)
+		if ys.Logger != nil {
+			ys.Logger.Warn("refusing to write a malformed mock",
+				zap.String("warningCode", models.CaptureWarningMalformedMock),
+				zap.Error(err))
+		}
+		return &PreparedMock{logger: ys.Logger, err: err}
+	}
+	// Preserve deterministic mock-rt-<hash> names on deduplicated session
+	// read-through mocks so they stay stable across rollovers and never
+	// collide with the recorder's sequential mock-<N> namespace.
+	if !mock.IsReadThrough() || !strings.HasPrefix(mock.Name, "mock-rt-") {
+		mock.Name = fmt.Sprint("mock-", ys.getNextID())
+	}
 	p := &PreparedMock{mock: mock, mockPath: filepath.Join(ys.MockPath, testSetID), mockFileName: ys.MockName, logger: ys.Logger}
 	if p.mockFileName == "" {
 		p.mockFileName = "mocks"
+	}
+	// A malformed mock missing its kind-specific request or response spec is
+	// refused across every format (YAML, JSON, gob) before encoding, so no
+	// encoder can dereference a nil spec pointer and no corrupt record reaches
+	// disk. Refused as ErrMockEncode + ErrMockMalformed, the recorder counts it
+	// under CaptureWarningMalformedMock and revokes its owning test.
+	if err := mock.ValidateSpec(); err != nil {
+		if ys.Logger != nil {
+			ys.Logger.Warn("refusing to write a malformed mock",
+				zap.String("warningCode", models.CaptureWarningMalformedMock),
+				zap.String("mock_name", mock.Name),
+				zap.String("mock_kind", string(mock.Kind)),
+				zap.Error(err))
+		}
+		p.err = fmt.Errorf("%w: %w", models.ErrMockEncode, err)
+		return p
 	}
 	// A fault on a call of any kind but HTTP is refused in every format
 	// (faultDropped): a text document of that kind, written by EncodeMock or
@@ -1179,7 +1209,7 @@ func encodeMockDoc(mock *models.Mock, effFormat yaml.Format, buf *bytes.Buffer, 
 			if hasMapperForKind(mock.Kind) {
 				return fmt.Errorf("%w: mockdb: kind %q has a registered MockYAMLMapper but the json format cannot encode it; record with storageFormat yaml", errMapperEncode, mock.Kind)
 			}
-			return fmt.Errorf("%w (json): unsupported mock kind %q", models.ErrMockEncode, mock.Kind)
+			return fmt.Errorf("%w (json): %w: %q", models.ErrMockEncode, models.ErrMockInvalidKind, mock.Kind)
 		}
 		if err := json.NewEncoder(buf).Encode(jsonDoc); err != nil {
 			return fmt.Errorf("failed to encode mock json: %w", err)
@@ -1192,7 +1222,11 @@ func encodeMockDoc(mock *models.Mock, effFormat yaml.Format, buf *bytes.Buffer, 
 		// Either way the document is made in memory first: marshaling in
 		// place can fail partway (a value YAML cannot marshal), and what the
 		// emitter had streamed by then would be half a document in the file.
-		if v, inPlace := encodeMockInPlace(mock); inPlace {
+		v, inPlace, err := encodeMockInPlace(mock)
+		if err != nil {
+			return fmt.Errorf("%w (yaml): %w", models.ErrMockEncode, err)
+		}
+		if inPlace {
 			// A mock that holds a string a block scalar cannot carry is
 			// written with it double-quoted (yaml.EncodeQuoted): as the
 			// literal block yaml.v3 picks, it would not read back, and
@@ -1486,10 +1520,10 @@ func (ys *MockYaml) drainAndClose() {
 }
 
 // gobKinded is mock under the kind a mocks.gob holds it as (Mock.DiskKind),
-// on a copy when that differs: an HTTP mock with a fault as models.HTTPFault,
-// which no parser of a keploy that knows no faults takes, so its call misses
-// there instead of being served the head as a whole answer.
-// forEachGobMockCut reads it back as HTTP.
+// on a copy when that differs: an HTTP or a gRPC mock with a fault under its
+// fault kind (models.HTTPFault, models.GRPCFault), which no parser of a
+// keploy that knows no such faults takes, so its call misses there instead
+// of being served as a whole answer. forEachGobMockCut reads it back.
 func gobKinded(mock *models.Mock) *models.Mock {
 	if mock == nil || mock.DiskKind() == mock.Kind {
 		return mock
@@ -1500,18 +1534,24 @@ func gobKinded(mock *models.Mock) *models.Mock {
 }
 
 // persisted is mock as a mocks.gob holds it: its origin as a file holds one
-// (models.Origin.Persisted, without what only travels), on a copy when that
-// differs; mock itself otherwise. gob writes every field a mock has.
+// (models.Origin.Persisted, without what only travels) and its variables
+// without declared-only entries (models.MockVariables.Persisted), on a copy
+// when either differs; mock itself otherwise. gob writes every field a mock has.
 func persisted(mock *models.Mock) *models.Mock {
 	if mock == nil {
 		return nil
 	}
-	if p := mock.Origin.Persisted(); p != mock.Origin {
-		c := mock.ShallowCopy()
-		c.Origin = p
-		return c
+	p := mock.Origin.Persisted()
+	stripVars := mock.Spec.Variables.HasDeclared()
+	if p == mock.Origin && !stripVars {
+		return mock
 	}
-	return mock
+	c := mock.ShallowCopy()
+	c.Origin = p
+	if stripVars {
+		c.Spec.Variables = mock.Spec.Variables.Persisted()
+	}
+	return c
 }
 
 func (ys *MockYaml) gobWriteOne(job gobWriteJob) error {
@@ -1642,7 +1682,7 @@ func (ys *MockYaml) gobCarryOverLocked(filePath, tmpPath string) error {
 	carried := 0
 	cut, err := forEachGobMockCut(ys.MockPath, filePath, func(m *models.Mock) error {
 		carried++
-		return ys.gobEnc.Encode(gobKinded(m))
+		return ys.gobEnc.Encode(gobKinded(persisted(m)))
 	})
 	if err != nil {
 		return err
@@ -2236,8 +2276,8 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 			}
 			// gob has no per-kind decoder either: a fault is validated here,
 			// as DecodeMocks and DecodeMocksJSON validate theirs. A mock
-			// forEachGobMockCut left of kind HttpFault has no fault.
-			if (mock.Kind == models.HTTPFault && !faultKindSupported(mock.Kind, mock, logger, false)) ||
+			// forEachGobMockCut left of a fault kind has no fault.
+			if (isFaultDiskKind(mock.Kind) && !faultKindSupported(mock.Kind, mock, logger, false)) ||
 				(mock.Spec.Fault != nil && !faultSupported(mock, logger, false)) {
 				addSkipped(&out, mock.Name, mock.Kind)
 				return nil
@@ -2524,7 +2564,15 @@ func (ys *MockYaml) GetHTTPMocks(ctx context.Context, testSetID string, mockPath
 
 	var httpMocks []*models.HTTPDoc
 	for _, mock := range tcsMocks {
-		if mock.Kind != "Http" {
+		if mock == nil || mock.Kind != models.HTTP {
+			continue
+		}
+		if mock.Spec.HTTPReq == nil || mock.Spec.HTTPResp == nil {
+			if ys.Logger != nil {
+				ys.Logger.Warn("skipping malformed HTTP mock without request or response spec",
+					zap.String("warningCode", models.CaptureWarningMalformedMock),
+					zap.String("mock_name", mock.Name))
+			}
 			continue
 		}
 		var httpMock models.HTTPDoc
@@ -2761,4 +2809,11 @@ func (ys *MockYaml) ResetCounterID() {
 // set's highest existing index instead.
 func (ys *MockYaml) SetCounterID(id int64) {
 	atomic.StoreInt64(&ys.idCounter, id)
+}
+
+// isFaultDiskKind reports whether kind is a fault kind (models.HTTPFault,
+// models.GRPCFault): the kind of a mock with a fault, on disk only.
+func isFaultDiskKind(kind models.Kind) bool {
+	_, ok := models.FaultBaseKind(kind)
+	return ok
 }

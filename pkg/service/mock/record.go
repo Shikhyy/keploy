@@ -285,7 +285,14 @@ func (m *mockService) Record(ctx context.Context) error {
 	if requests {
 		// The old cases stay until the run has ended so the new ones are numbered after them: a flow
 		// re-recorded on its own must not reuse the names of the flows the set carries.
-		defer m.deleteCases(persistCtx, name, m.caseNames(persistCtx, name))
+		// Delete them only when this re-record is actually kept; an interrupted, empty, or failed
+		// run must leave the existing set's old test cases intact.
+		oldCases := m.caseNames(persistCtx, name)
+		defer func() {
+			if keep {
+				m.deleteCases(persistCtx, name, oldCases)
+			}
+		}()
 	}
 
 	// The run's mock.real (proven switch only), before the capture arms:
@@ -317,6 +324,10 @@ func (m *mockService) Record(ctx context.Context) error {
 	// This round's streams end by the agent's markers when it can
 	// (round_end.go): its token names them to the agent.
 	round := newRoundEnd(m.instrumentation)
+	defer func() {
+		stopCapture()
+		round.forget()
+	}()
 	captureCtx = round.on(captureCtx)
 	outgoing, err := m.instrumentation.GetOutgoing(captureCtx, models.OutgoingOptions{
 		Rules:                     m.config.BypassRules,
@@ -431,6 +442,7 @@ func (m *mockService) Record(ctx context.Context) error {
 	//     (PIDMapReader). Read here, with the compose app still parked.
 	pidBase := m.pidMapBaseline(ctx, "record")
 	lossesBase := m.captureLossBaseline(ctx)
+	defaultLossBase := m.defaultRecordLossBaseline(ctx)
 
 	// 5. Release the compose app now that the capture is armed and draining.
 	//    This is the post-arm half of step 2 — see releaseComposeApp.
@@ -512,6 +524,10 @@ func (m *mockService) Record(ctx context.Context) error {
 	pidCheck := m.pidMapRefusedDuring(persistCtx, pidBase, "record")
 	// So is what else it could not capture (under the proven switch).
 	lostAll, lostErr := m.captureLossesDuring(persistCtx, lossesBase)
+	// In default mode (switch off, outside compose), issue one final read
+	// before stopCapture() and warn on any judged capture losses without
+	// failing or discarding the recording.
+	m.warnDefaultRecordLosses(persistCtx, name, defaultLossBase)
 	// A record that is judged keeps what it captured whatever the agent
 	// could not capture (design v14 §7.5): each test's window carries what
 	// was lost while it ran or before it (a loss charges the test open when

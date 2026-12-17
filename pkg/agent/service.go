@@ -52,6 +52,14 @@ type ProxyAddressReporter interface {
 	ProxyIPv4() string
 }
 
+// ProxyIPv6AddressReporter is the optional extension implemented by hooks that
+// know a native IPv6 address the application reaches the proxy at (single-stack
+// IPv6 pods). Returns "" when the proxy has no native IPv6 address.
+type ProxyIPv6AddressReporter interface {
+	// ProxyIPv6 is only meaningful once Load has returned.
+	ProxyIPv6() string
+}
+
 // ProxyPortsSetter is the optional extension implemented by hooks that can be
 // told, once loaded, that the proxy listens on another port than the one they
 // loaded with, or its DNS server does: the proxy moved off a port another
@@ -59,6 +67,42 @@ type ProxyAddressReporter interface {
 // taken port a failed start.
 type ProxyPortsSetter interface {
 	SetProxyPorts(proxyPort, dnsPort uint32) error
+}
+
+// DNSMaxSlots is the maximum number of distinct UDP DNS nameservers that can
+// receive dedicated slot ports per agent lifetime. Must match
+// KEPLOY_DNS_MAX_SLOTS in keploy/ebpf headers/k_maps.h (verified by
+// pkg/agent/hooks/linux/mirrors_test.go).
+const DNSMaxSlots = 16
+
+// DNSSlotPortsSetter is the optional extension implemented by hooks that route
+// each distinct UDP DNS nameserver to its own dedicated slot port (slot 0 =
+// main DNSPort on the exact redirect target, slots 1..15 = auxiliary ports
+// over a fixed contiguous port range) so concurrent multi-nameserver queries
+// on one shared UDP socket (e.g. Netty DnsNameResolver) never clobber each
+// other's SNAT target while single-nameserver pods stay on DNSPort alone.
+// Implementations MUST also implement DNSSlotFilterAttacher; otherwise the
+// proxy refuses to open auxiliary slot listeners (fail closed).
+type DNSSlotPortsSetter interface {
+	SetDNSSlotPorts(v4Ports, v6Ports []uint32) error
+	ClearDNSSlotPorts()
+}
+
+// DNSSlotFilterAttacher is implemented by hooks that attach a kernel socket
+// filter (SO_ATTACH_BPF) inside ListenConfig.Control before bind() on every
+// UDP DNS listener (slot 0 and auxiliary slots) so unsolicited peers are
+// dropped silently in the kernel before reaching user space.
+type DNSSlotFilterAttacher interface {
+	AttachDNSSlotFilter(rc syscall.RawConn) error
+}
+
+// TCPDNSCreditVerifier is the optional extension implemented by hooks that
+// record one-shot, timestamped TCP SYN credits (dns_tcp_credits) for
+// redirected TCP DNS connections. The TCP DNS accept loop consumes the credit
+// before serving any bytes and closes unsolicited or stale connections
+// immediately (fail closed).
+type TCPDNSCreditVerifier interface {
+	ConsumeTCPDNSCredit(peer netip.AddrPort) (bool, error)
 }
 
 // PIDMapReporter is the optional extension implemented by hooks that count
@@ -184,6 +228,42 @@ func WrittenIn(test string) string {
 // been counted, so a call the application made before the read is in it.
 type CaptureLossDrainer interface {
 	DrainCaptureLosses(ctx context.Context) error
+}
+
+type finalCaptureLossReadKey struct{}
+
+// FinalCaptureLossReadQuery is the query parameter, set to "1", by which a
+// final capture-loss read (WithFinalCaptureLossRead) reaches the agent over
+// HTTP: GET /agent/capturelosses?final=1 and
+// GET /agent/capturelosses/uncharged?final=1.
+const FinalCaptureLossReadQuery = "final"
+
+// WithFinalCaptureLossRead marks ctx as the final capture-loss read after the
+// application has stopped and before the agent stops, so a CaptureLossDrainer
+// can distinguish mid-run reads from the final drain (for example, to run a
+// bounded barrier for processes still alive at stop).
+//
+// Final does not mean last: later non-final reads may follow (such as per-test
+// reads while trailing frames drain after the stop), and capture may continue
+// from processes still alive. Drainers must not treat a final read as the end
+// of capture (do not stop background reclamation or close capture servers on
+// it), and must decide each slot at most once so a repeated final read or a
+// subsequent exit pass never double-names the same loss.
+func WithFinalCaptureLossRead(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, finalCaptureLossReadKey{}, true)
+}
+
+// IsFinalCaptureLossRead reports whether ctx is marked as the final
+// capture-loss read (WithFinalCaptureLossRead).
+func IsFinalCaptureLossRead(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	final, _ := ctx.Value(finalCaptureLossReadKey{}).(bool)
+	return final
 }
 
 // CaptureLossErrReporter is the optional extension implemented by hooks whose
@@ -395,22 +475,36 @@ type ShimReporter interface {
 
 // RunMemberReporter is the optional extension implemented by hooks that hold
 // the run's processes themselves: Windows's, whose job object every process
-// the run's command starts joins, with no breakaway. A claim is the run's when
-// its process descends from keploy's client. On Linux the client, as the
-// run's child subreaper, adopts a process whose parent exited, so its chain
-// stays whole; on Windows that process keeps its exited parent's number,
-// which names no process or a later one, and descends from no one. The agent
-// then asks these hooks: a process they hold is the run's, wherever its chain
-// was cut. With hooks that do not implement it, nothing is asked.
+// the run's command starts joins, with no breakaway, or a Docker-mode agent's
+// container membership hook. A claim is the run's when its process descends
+// from keploy's client. On Linux the client, as the run's child subreaper,
+// adopts a process whose parent exited, so its chain stays whole; on Windows
+// that process keeps its exited parent's number, which names no process or a
+// later one, and descends from no one. In Docker mode the client runs in
+// another pid namespace, so its pid names nothing in the agent's namespace.
+// The agent then asks these hooks: a process they hold is the run's, wherever
+// its chain was cut. With hooks that do not implement it, nothing is asked.
 type RunMemberReporter interface {
 	// HoldsInRun reports whether process pid, created at start (its
 	// creation time as the agent read it for the claim: on Windows, FILETIME
-	// ticks), is one of the run's processes now. It never waits. It is also
-	// asked about the child a claim names (models.InstanceReq.Child), which
-	// may have been created a moment ago, suspended, and run nothing yet: it
-	// answers from the run's membership itself, not from what the process
-	// has said or anything the hooks have been told of it so far.
+	// ticks; on Linux, /proc/<pid>/stat field 22 ticks), is one of the run's
+	// processes now. It never waits. It is also asked about the child a claim
+	// names (models.InstanceReq.Child), which may have been created a moment
+	// ago, suspended, and run nothing yet: it answers from the run's
+	// membership itself, not from what the process has said or anything the
+	// hooks have been told of it so far.
 	HoldsInRun(pid int, start uint64) bool
+}
+
+// RunMemberContextReporter is the optional context-aware extension of
+// RunMemberReporter, implemented by hooks whose membership check may perform a
+// bounded wait for per-run registration (for example, a Docker-mode agent
+// waiting briefly for its CLI to report the app container ID). When
+// implemented, the agent calls HoldsInRunContext in place of HoldsInRun so the
+// wait ends immediately if the claim request is cancelled. Implementations
+// must fail closed on any error or context cancellation.
+type RunMemberContextReporter interface {
+	HoldsInRunContext(ctx context.Context, pid int, start uint64) bool
 }
 
 // CallerSocketReporter is the optional extension implemented by hooks that
@@ -876,6 +970,15 @@ type RecordedDestinationsSeeder interface {
 	SeedRecordedDestinations(mocks []*models.Mock)
 }
 
+// RecordedHTTP1DestinationsSeeder is the optional extension implemented by
+// proxies whose ALPN decision can be told the stored set's recorded HTTP/1
+// destinations (first mock per host+port across the whole set) so an
+// HTTP/1-only host on a port shared with HTTP/2 mocks stays on HTTP/1 across
+// every window of the set.
+type RecordedHTTP1DestinationsSeeder interface {
+	SeedRecordedHTTP1Destinations(mocks []*models.Mock)
+}
+
 // RecordedWindowsSeeder is the optional extension implemented by proxies whose
 // mock manager can be told the recorded window of every test of the set being
 // staged (models.MockFilterParams.RecordedWindows). Optional in the same style
@@ -975,6 +1078,65 @@ type TestRequestTaker interface {
 	TakeTestRequest(req *models.TestRequest)
 }
 
+// ActiveWindowCloser is the optional extension implemented by proxies that can
+// close the currently active per-test mock window in non-exact mode as soon as
+// a test's simulated request returns, emptying the per-test pool while keeping
+// session/connection and startup pools intact so post-response tails cannot
+// consume test N's mocks or bleed into test N+1.
+type ActiveWindowCloser interface {
+	CloseActiveTestWindow(testName string)
+}
+
+// AbsentPropagatedHeadersSetter is the optional extension implemented by
+// proxies whose mock manager holds the open test's absent propagated header
+// values (MockFilterParams.AbsentPropagatedHeaders). Every accepted filter call
+// replaces the active map (installing nil whenever a filter opens no test).
+type AbsentPropagatedHeadersSetter interface {
+	SetOpenTestAbsentPropagated(headers map[string]string)
+}
+
+// AbsentAgentHeadersSetter is the optional extension implemented by proxies
+// whose mock manager holds all three open-test absent agent-header excusal sets
+// (propagated, hop-minted, and key-only minted agent keys) and replaces them
+// atomically on every accepted filter call.
+type AbsentAgentHeadersSetter interface {
+	SetOpenTestAbsentAgentHeaders(propagated, hopMinted map[string]string, mintedKeys []string)
+}
+
+// AbsentHeaderNamesSetter is the optional extension implemented by proxies
+// whose mock manager atomically installs the open test ID and per-test
+// ExcusedAbsentHeaderNames alongside the Rule 1 absent agent-header sets.
+// Kept separate from AbsentAgentHeadersSetter so existing enterprise proxies
+// keep compiling without immediate changes.
+type AbsentHeaderNamesSetter interface {
+	SetOpenTestAbsentHeaderNames(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string)
+}
+
+// AbsentHeaderKeysToleratorSetter is the optional extension implemented by
+// proxies whose mock manager atomically installs the open test's absent-header
+// rules together with TolerateAbsentHeaderKeys (the Pass-1 guarded absent-key
+// fallback tier). Kept separate from AbsentHeaderNamesSetter so existing
+// proxies keep compiling without immediate changes.
+type AbsentHeaderKeysToleratorSetter interface {
+	SetOpenTestAbsentHeaderRules(testID string, propagated, hopMinted map[string]string, mintedKeys, excusedNames []string, tolerateAbsentKeys bool)
+}
+
+// ExplicitWorkerStartupSetter is the optional extension implemented by proxies
+// whose mock manager records the mock names explicitly listed in
+// Mapping.Worker and Mapping.Startup on staging so the Pass-1 guarded
+// absent-header fallback tier can admit them while excluding unnamed
+// lifetime-less session mocks.
+type ExplicitWorkerStartupSetter interface {
+	SetExplicitWorkerStartupMocks(names []string)
+}
+
+// ExcusedAbsentHeaderNamesReader is the optional extension implemented by
+// proxies whose mock manager records per-test-ID absent-header-name excusals
+// (from the per-test list or the requestheader bucket) at excusal time.
+type ExcusedAbsentHeaderNamesReader interface {
+	DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbsentHeader
+}
+
 // ClientTestsReader is the optional extension implemented by proxies whose
 // learn step reads keploy mock's tests as a test harness's client tests
 // (learn.Tracker.SetClientTests): ClientTests reports whether it does, which
@@ -1067,6 +1229,16 @@ type ExactWorkerServer interface {
 // test's own recordings of it, which the rest never answers.
 type ExactWorkerSkippedServer interface {
 	ServeExactWorkerSkipped(names, skipped []string) error
+}
+
+// ExactWorkerReusableServer is implemented by a proxy that serves, under exact
+// serving, a worker scope part of which is read-only two-pass curated
+// background mocks (models.CuratedBackgroundRule): ServeExactWorkerReusable is
+// ServeExactWorker, with reusable those names of names that may answer any
+// number of test windows in the staging without being spent on the first
+// window's consume.
+type ExactWorkerReusableServer interface {
+	ServeExactWorkerReusable(names, reusable []string) error
 }
 
 // ExactBackgroundServer is implemented by a proxy that serves a test set's
@@ -1295,6 +1467,15 @@ type AppClockShownSetter interface {
 	SetAppClockShown(f func(from, to time.Time) ([]learn.Span, bool))
 }
 
+// TestClockShownSetter is an optional proxy capability, beside
+// AppClockShownSetter: SetTestClockShown makes the learn tracker read,
+// through f, what the test process's patched clock showed between two real
+// instants (learn.Tracker.SetTestClockShown); nil where the test binary does
+// not run on keploy's patched clock.
+type TestClockShownSetter interface {
+	SetTestClockShown(f func(from, to time.Time) ([]learn.Span, bool))
+}
+
 // PoolNamesSetter is an optional ExactServer capability: SetPoolNames hands the
 // proxy the names the replay's scope table puts in a pool slice, of every key,
 // so that the parsers' learn steps can tell the pool's mocks from a test's
@@ -1361,6 +1542,14 @@ type SeriesRepeatReader interface {
 	SeriesRepeats() (map[string]int64, error)
 }
 
+// MockActivityReader is implemented by a proxy that reports a non-draining
+// live snapshot of outbound mock activity for /agent/mock/stats: total mocks
+// served (consumed), total mock misses observed (missed), and outbound calls
+// currently in flight (inFlight) when inFlightCounted is true.
+type MockActivityReader interface {
+	MockActivity() (consumed, missed, inFlight int, inFlightCounted bool)
+}
+
 // ExactAheadServer is an optional ExactServer capability: ServeExactPoolAhead
 // is ServeExactPool that also answers, while no test is open, the next test's
 // mocks that were in flight when it began (ahead, models.ExactServing.Ahead),
@@ -1418,6 +1607,13 @@ type TestWindowNoter interface {
 	CloseTestWindow(seq uint64)
 }
 
+// StartupPhaseEnder is an optional capability of a proxy: it is told that a
+// test began (the agent's scope begin), so that its startup line counts no
+// call of a test.
+type StartupPhaseEnder interface {
+	EndStartupPhase()
+}
+
 // ScopeStager is an optional Proxy capability: it stages the pool of a test
 // of keploy mock replay that its harness began (open) or ended (!open) without
 // a worker pid, with the proven switch off. Such a test is served the mocks
@@ -1452,6 +1648,54 @@ type WindowedProxy interface {
 // ExactTestOpener opens a test under exact serving.
 type WindowedTestOpener interface {
 	OpenTestWithWindow(ctx context.Context, filtered, unFiltered []*models.Mock, start, end time.Time, given []models.VariableBinding) error
+}
+
+// ErrUnfilteredNotRetained is returned by UnfilteredRetainingWindowedProxy
+// methods when the proxy cannot safely retain its already-staged unfiltered
+// tier under its staging lock (for example, a concurrent DeleteUnFilteredMock,
+// ResetForReplaySession, worker manager invalidation, or lax session promotion
+// raced after CanRetainUnfiltered). The proxy leaves its trees, window, and
+// variable state untouched so the caller can fall back to full staging.
+var ErrUnfilteredNotRetained = errors.New("unfiltered tier cannot be retained")
+
+// UnfilteredRetainingWindowedProxy is an optional WindowedProxy extension that
+// replaces the per-test and startup tiers for a new test window while keeping
+// the already-staged unfiltered (session/connection) tier in place, avoiding
+// reloading, copying, and rebuilding the unfiltered trees on every test when
+// the unfiltered pool has not changed across windows.
+type UnfilteredRetainingWindowedProxy interface {
+	SetFilteredMocksWithWindow(ctx context.Context, filtered []*models.Mock, start, end time.Time) error
+	OpenTestFilteredWithWindow(ctx context.Context, filtered []*models.Mock, start, end time.Time, given []models.VariableBinding) error
+	CanRetainUnfiltered() bool
+}
+
+// MappingUnfilteredRetainingWindowedProxy is an optional extension of
+// UnfilteredRetainingWindowedProxy for mapping-mode (pass-2) replay. It retains
+// the already-staged unfiltered tier across tests and updates TestModeInfo.IsFiltered
+// only for names leaving or joining mockMapping in O(|prev|+|next|), avoiding
+// per-test LoadAll, whole-pool sorting, and unfiltered tree rebuilds.
+type MappingUnfilteredRetainingWindowedProxy interface {
+	UnfilteredRetainingWindowedProxy
+	SetFilteredMocksWithMappingWindow(ctx context.Context, filtered []*models.Mock, mockMapping []string, start, end time.Time) error
+	OpenTestFilteredWithMappingWindow(ctx context.Context, filtered []*models.Mock, mockMapping []string, start, end time.Time, given []models.VariableBinding) error
+}
+
+// ErrStartupNotRetained is returned by StartupRetainingWindowedProxy methods
+// when the proxy cannot safely retain its already-staged startup tier under
+// its staging lock (for example, a set boundary, cutoff change, or worker
+// manager invalidation raced after CanRetainStartup). The proxy leaves its
+// trees, window, and variable state untouched so the caller can fall back to
+// reloading the startup band.
+var ErrStartupNotRetained = errors.New("startup tier cannot be retained")
+
+// StartupRetainingWindowedProxy is an optional WindowedProxy extension that
+// retains the already-staged startup tier across per-test windows under strict
+// timestamp filtering when firstWindowStart is unchanged, avoiding repeated
+// disk.LoadBefore reads and startup tree rebuilds on every test.
+type StartupRetainingWindowedProxy interface {
+	CanRetainStartup(firstWindowStart time.Time, agentOwnsConsumed bool, clientConsumed map[string]models.MockState) bool
+	SetMocksWithWindowRetainingStartup(ctx context.Context, filtered, unFiltered []*models.Mock, start, end time.Time, retainUnfiltered bool) error
+	OpenTestWithWindowRetainingStartup(ctx context.Context, filtered, unFiltered []*models.Mock, start, end time.Time, given []models.VariableBinding, retainUnfiltered bool) error
 }
 
 // AsyncMockLoader is an optional Proxy capability. The agent hands the proxy

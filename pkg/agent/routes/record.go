@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -46,6 +47,11 @@ type Agent struct {
 	// serves asks from; nil is the agent process's own (netnames.Default),
 	// the one its proxy reads.
 	netNames *netnames.Store
+	// warnedDroppedHeaders records header names already logged at Warn when
+	// dropped from /updatemockparams absent-header excusal rules so a version
+	// skew logs once per header name per agent run rather than once per test.
+	warnedDroppedMu      sync.Mutex
+	warnedDroppedHeaders map[string]struct{}
 }
 
 // agentReadyFilePath is the path MakeAgentReady writes on success. It
@@ -169,6 +175,10 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		r.Post("/mappings", a.HandleMappings)
 		r.Post("/mock", a.MockOutgoing)
 		r.Post("/storemocks", a.StoreMocks)
+		r.Post("/storemocks/begin", a.StoreMocksBegin)
+		r.Post("/storemocks/batch", a.StoreMocksBatch)
+		r.Post("/storemocks/commit", a.StoreMocksCommit)
+		r.Post("/storemocks/abort", a.StoreMocksAbort)
 		r.Post("/updatemockparams", a.UpdateMockParams)
 		r.Post("/stop", a.Stop)
 		r.Get("/record/pending", a.HandlePending)
@@ -179,7 +189,9 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		r.Get("/mockerrors", a.GetMockErrors)
 		r.Get("/ids", a.HandleIDs)
 		r.Get("/variables", a.HandleTestVariables)
+		r.Get("/excusedabsentheaders", a.HandleExcusedAbsentHeaders)
 		r.Post("/test-capture/begin", a.BeginTestErrorCapture)
+		r.Post("/test-window/close", a.CloseActiveTestWindow)
 		// Per-test scope API for `keploy mock record|replay` — a user's test
 		// runner marks per-test boundaries so mocks are attributed / restricted
 		// per test. See pkg/agent/routes/scope.go.
@@ -265,10 +277,17 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		r.Post("/hooks/after-test-run", a.HandleAfterTestRun)
 		r.Post("/hooks/app-starts-anew", a.HandleAppStartsAnew)
 		r.Post("/hooks/clock-run", a.HandleClockRun)
+		if d.OpenCallsHandler != nil {
+			r.Get("/open-calls", d.OpenCallsHandler)
+		}
 	})
 }
 
-type DefaultRoutes struct{}
+type DefaultRoutes struct {
+	// OpenCallsHandler, when non-nil, serves GET /agent/open-calls.
+	// Leaving it nil keeps the route unregistered (HTTP 404).
+	OpenCallsHandler http.HandlerFunc
+}
 
 type RouteHook interface {
 	New(r chi.Router, agent agent.Service, logger *zap.Logger)
@@ -393,6 +412,27 @@ func (a *Agent) HandleBeforeSimulate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	real := provenswitch.On() && len(req.Real) > 0
+	if req.Reanchor {
+		if real {
+			http.Error(w, "reanchor is not supported for mock.real test cases", http.StatusBadRequest)
+			return
+		}
+		rh, ok := agent.ActiveHooks.(agent.SimulateReanchorHook)
+		if !ok {
+			http.Error(w, "clock reanchor is not supported by active hooks", http.StatusNotImplemented)
+			return
+		}
+		reanchored, err := rh.ReanchorSimulate(r.Context(), req.TimeStamp, req.TestSetID, req.TestCaseName)
+		if err != nil {
+			a.logger.Error("failed to reanchor before simulate hook", zap.Error(err))
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(models.BeforeSimulateResponse{Reanchored: reanchored})
+		return
+	}
 	// A mock.real case without a recorded request time has nothing to
 	// freeze to: only its move onto real time below.
 	if !real || !req.TimeStamp.IsZero() {
@@ -426,7 +466,17 @@ func (a *Agent) HandleAfterSimulate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := agent.ActiveHooks.AfterSimulate(r.Context(), req.TestSetID, req.TestCaseName); err != nil {
+	var err error
+	if req.SendLagNS > 0 {
+		if lh, ok := agent.ActiveHooks.(agent.AfterSimulateLagHook); ok {
+			err = lh.AfterSimulateWithLag(r.Context(), req.TestSetID, req.TestCaseName, time.Duration(req.SendLagNS))
+		} else {
+			err = agent.ActiveHooks.AfterSimulate(r.Context(), req.TestSetID, req.TestCaseName)
+		}
+	} else {
+		err = agent.ActiveHooks.AfterSimulate(r.Context(), req.TestSetID, req.TestCaseName)
+	}
+	if err != nil {
 		a.logger.Error("failed to execute after simulate hook", zap.Error(err))
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -461,6 +511,18 @@ func (a *Agent) Health(w http.ResponseWriter, r *http.Request) {
 	// --proven flag; the CLI refuses an agent whose switch is not its own
 	// (provenswitch.CheckAgent).
 	w.Header().Set(provenswitch.HealthHeader, provenswitch.State())
+	if _, ok := a.svc.(stagedStoreMocksService); ok {
+		w.Header().Set(models.StoreMocksProtocolHeader, models.StoreMocksProtocolBatchedV1)
+	}
+	if bp, ok := a.svc.(interface{ BoundProxyPorts() (uint32, uint32) }); ok {
+		proxyPort, dnsPort := bp.BoundProxyPorts()
+		if proxyPort != 0 {
+			w.Header().Set(models.AgentProxyPortHeader, strconv.FormatUint(uint64(proxyPort), 10))
+		}
+		if dnsPort != 0 {
+			w.Header().Set(models.AgentDNSPortHeader, strconv.FormatUint(uint64(dnsPort), 10))
+		}
+	}
 	a.setCapabilities(w)
 	w.WriteHeader(http.StatusOK)
 	render.JSON(w, r, "OK")
@@ -474,12 +536,23 @@ func (a *Agent) Health(w http.ResponseWriter, r *http.Request) {
 // it. A 503 before SetupCA has established the CA lets the client distinguish
 // "not ready yet" from a transport failure.
 func (a *Agent) CACert(w http.ResponseWriter, _ *http.Request) {
-	certPEM := pTls.ActiveCACertPEM()
+	if pTls.IsNoCAMode() {
+		w.Header().Set(models.AgentNoCAHeader, "1")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	a.writeCACert(w, pTls.ActiveCACertPEM())
+}
+
+func (a *Agent) writeCACert(w http.ResponseWriter, certPEM []byte) {
 	if len(certPEM) == 0 {
 		http.Error(w, "CA not ready", http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("Content-Type", "application/x-pem-file")
+	if pTls.SkipJavaTrustStore() {
+		w.Header().Set(models.AgentSkipJavaTrustStoreHeader, "1")
+	}
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write(certPEM); err != nil {
 		a.logger.Debug("failed to write CA certificate response", zap.Error(err))
@@ -497,6 +570,10 @@ func (a *Agent) HandlePcapStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming not supported by transport", http.StatusInternalServerError)
 		return
 	}
+	if isServerStopping(r.Context()) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	w.Header().Set("Content-Type", "application/vnd.tcpdump.pcap")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -512,8 +589,10 @@ func (a *Agent) HandlePcapStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unsub()
+	ctx, cancel := nonCaptureContext(r.Context())
+	defer cancel()
 	flusher.Flush() // push the pcap file header to the client
-	<-r.Context().Done()
+	<-ctx.Done()
 }
 
 // HandleKeylogStream is a long-lived chunked response that emits
@@ -527,15 +606,21 @@ func (a *Agent) HandleKeylogStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming not supported by transport", http.StatusInternalServerError)
 		return
 	}
+	if isServerStopping(r.Context()) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
+	ctx, cancel := nonCaptureContext(r.Context())
+	defer cancel()
 	// Wrap so each Write flushes immediately — keylog lines are
 	// short and bursty, and Wireshark wants them as soon as the
 	// matching encrypted frames arrive in the parallel pcap stream.
-	if err := a.svc.StreamKeylog(r.Context(), &flushOnWrite{w: w, flusher: flusher}); err != nil {
+	if err := a.svc.StreamKeylog(ctx, &flushOnWrite{w: w, flusher: flusher}); err != nil {
 		a.logger.Warn("keylog stream ended with error", zap.Error(err))
 	}
 }
@@ -543,12 +628,22 @@ func (a *Agent) HandleKeylogStream(w http.ResponseWriter, r *http.Request) {
 // flushOnWrite invokes http.Flusher.Flush after every Write so
 // streamed bytes leave the agent's buffer immediately.
 type flushOnWrite struct {
-	w       http.ResponseWriter
-	flusher http.Flusher
+	w             http.ResponseWriter
+	flusher       http.Flusher
+	headerChecked atomic.Bool
 }
 
 func (f *flushOnWrite) Write(p []byte) (int, error) {
-	n, err := f.w.Write(p)
+	rw := f.w
+	if f.headerChecked.CompareAndSwap(false, true) {
+		if rw.Header().Get("Content-Type") == "" {
+			rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		}
+		if rw.Header().Get("X-Content-Type-Options") == "" {
+			rw.Header().Set("X-Content-Type-Options", "nosniff")
+		}
+	}
+	n, err := rw.Write(p)
 	if n > 0 {
 		f.flusher.Flush()
 	}
@@ -625,6 +720,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 	// A recording's client that drains this stream after its stop holds it
 	// open until it has: a stop signal waits for that (holdForDrain).
 	defer holdForDrain(r)()
+	defer attachFrameStream(r)()
 	a.logger.Debug("Received request to handle incoming test cases")
 
 	// Flush headers to ensure the client gets the response immediately
@@ -633,19 +729,6 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Streaming unsupported!", http.StatusInternalServerError)
 		return
 	}
-
-	// Set up Multipart Writer
-	mw := multipart.NewWriter(w)
-	defer func() {
-		if err := mw.Close(); err != nil {
-			streamWriteFailed(a.logger, r, "failed to close multipart writer", err)
-		}
-		// Flush the final boundary so the client sees a clean EOF
-		// instead of "unexpected EOF" when the connection tears down.
-		flusher.Flush()
-	}()
-	w.Header().Set("Content-Type", "multipart/mixed; boundary="+mw.Boundary())
-	w.Header().Set("Cache-Control", "no-cache")
 
 	// Create a context with the request's context to manage cancellation
 	errGrp, _ := errgroup.WithContext(r.Context())
@@ -676,6 +759,26 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("%s: %v", stopReason, err), http.StatusInternalServerError)
 		return // Important: return after handling the error
 	}
+
+	trackedW, untrackProgress := trackFrameProgress(w, r)
+	defer untrackProgress()
+	w = trackedW
+
+	// Set up Multipart Writer after setup error paths succeed so error
+	// replies are never wrapped with a multipart boundary or counted as
+	// frame drain progress.
+	mw := multipart.NewWriter(w)
+	defer func() {
+		if err := mw.Close(); err != nil {
+			streamWriteFailed(a.logger, r, "failed to close multipart writer", err)
+		}
+		// Flush the final boundary so the client sees a clean EOF
+		// instead of "unexpected EOF" when the connection tears down.
+		flusher.Flush()
+	}()
+	w.Header().Set("Content-Type", "multipart/mixed; boundary="+mw.Boundary())
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	// Test cases built and not yet taken here wait in tc: a stop's drain
 	// waits for them (syncMock BacklogBefore).
 	defer syncmgr.Get().WatchTestCaseQueue(func() int { return len(tc) })()
@@ -750,6 +853,15 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		}
 		return overSizeLost
 	}
+	// Tally of test cases left out fail-closed at capture time because their
+	// response timestamp preceded their request timestamp
+	// (NoteInvertedTestCase). Opened before headers go out so drops noted
+	// while this stream is open are counted (matching LossTally and
+	// OverSizeTally); read once (sessionInverted) together with
+	// tcsInvertedLeftOut (stream-level drops) so the end marker, summary,
+	// and WARN always agree.
+	invertedTally := syncmgr.Get().OpenInvertedTally()
+	defer invertedTally.Close()
 	// The requests the ingress serves and does not record as test cases
 	// (syncMock NoteNotRecorded), each told to this stream's client as it
 	// comes (tellNotRecorded), from here: the agent's line names each by
@@ -805,9 +917,56 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 	// Use select (not for-range) so context cancellation is checked
 	// concurrently with channel receive — otherwise the handler blocks
 	// forever during shutdown when no test cases are arriving.
-	var tcsSentSoFar int       // TCs sent to CLI this session
-	var tcsSuppressedSoFar int // TCs suppressed: a pressure or orphan span overlapped the TC's HTTP window, or its mock was capacity-dropped
-	var tcsUnsettled int       // TCs the hold's bound released before their verdict was final
+	var tcsSentSoFar int          // TCs sent to CLI this session
+	var tcsSuppressedSoFar int    // TCs suppressed on the stream: pressure/orphan overlap, capacity-dropped mock, or response timestamp before request timestamp
+	var tcsInvertedLeftOut uint64 // TCs left out fail-closed on the stream because response timestamp preceded request timestamp
+	var tcsUnsettled int          // TCs the hold's bound released before their verdict was final
+	var invertedRead bool
+	var invertedTotal, invertedCapture uint64
+	sessionInverted := func() (total, capture uint64) {
+		if !invertedRead {
+			invertedRead = true
+			invertedCapture = invertedTally.Read()
+			invertedTotal = invertedCapture + tcsInvertedLeftOut
+		}
+		return invertedTotal, invertedCapture
+	}
+	// recordInvertedDrop accounts for one stream-level inverted-window drop
+	// and logs per-test diagnostics (protocol, ingress, clock origin) at Debug.
+	recordInvertedDrop := func(t *models.TestCase, tcReqTime, tcRespTime time.Time) {
+		tcsSuppressedSoFar++
+		tcsInvertedLeftOut++
+		protocol := "http"
+		if t.Kind == models.GRPC_EXPORT {
+			protocol = "grpc"
+		}
+		clock := ""
+		if t.Origin != nil {
+			clock = t.Origin.Clock
+		}
+		a.logger.Debug("agent: TC left out fail-closed — response timestamp precedes request timestamp; not sent to CLI",
+			zap.String("tc_name", t.Name),
+			zap.Time("tc_req", tcReqTime),
+			zap.Time("tc_resp", tcRespTime),
+			zap.String("protocol", protocol),
+			zap.String("ingress", "routes.HandleIncoming"),
+			zap.String("clock", clock),
+			zap.String("kind", string(t.Kind)),
+			zap.Uint64("tcs_inverted_left_out", tcsInvertedLeftOut),
+		)
+	}
+	// dropIfInverted fails closed before a test case enters the test-case hold
+	// or send(), discarding any uploaded form files immediately so inverted
+	// test cases never occupy hold capacity or wait on the watermark.
+	dropIfInverted := func(t *models.TestCase) bool {
+		tcReqTime, tcRespTime := models.ReconcileTestCaseWindow(t)
+		if !models.IsInvertedWindow(tcReqTime, tcRespTime) {
+			return false
+		}
+		discardUpload(a.logger, t)
+		recordInvertedDrop(t, tcReqTime, tcRespTime)
+		return true
+	}
 	// The TCs left out over the requests a parser never read because the
 	// recording's stop cut it short: named at WARN once, as the session
 	// ends (summarize).
@@ -826,8 +985,16 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		// its GrpcReq's and GrpcResp's. Read as an HTTP one's, they were zero,
 		// on which the span checks below make no claim, so a gRPC test case a
 		// pause or a hole overlapped was streamed without the mocks it lost.
-		tcReqTime, tcRespTime := testCaseWindow(t)
+		tcReqTime, tcRespTime := models.ReconcileTestCaseWindow(t)
+		// Fail closed on any test case whose captured response timestamp
+		// precedes its request timestamp: keeping a test case without
+		// guaranteed mocks breaks replay.
+		if models.IsInvertedWindow(tcReqTime, tcRespTime) {
+			recordInvertedDrop(t, tcReqTime, tcRespTime)
+			return true
+		}
 		if _, left := leftovers[tcReqTime.UnixNano()]; left && !tcReqTime.IsZero() {
+			syncmgr.Get().NoteLeftOut(tcReqTime, tcRespTime)
 			a.logger.Debug("Test case left out: its request was in flight across the stop of a recording that has ended",
 				zap.Time("request_time", tcReqTime))
 			return true
@@ -867,6 +1034,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		mockDropped := syncmgr.Get().WasMockDroppedForTC(t.AgentName())
 
 		if hasPressure || hasOrphan || mockDropped {
+			syncmgr.Get().NoteLeftOut(spanFrom, spanTo)
 			tcsSuppressedSoFar++
 			// A stop cut's span is recorded before its orphan span
 			// (SyncMockManager.RecordStopCutWindow): one this orphan check
@@ -1098,8 +1266,10 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		// that is the intended trade; at a third of the session the
 		// operator has a materially thinner recording than they
 		// think, and must be told at a level they actually see.
+		inverted, invertedCap := sessionInverted()
+		totalSuppressed := tcsSuppressedSoFar + int(invertedCap)
 		logRecordingComplete := a.logger.Info
-		if massSuppressed(tcsSentSoFar, tcsSuppressedSoFar) {
+		if massSuppressed(tcsSentSoFar, totalSuppressed) {
 			logRecordingComplete = a.logger.Warn
 		}
 		// Read once: the warning and the summary say the same.
@@ -1160,6 +1330,13 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 				zap.Strings("calls_most", overSize.Calls),
 				zap.String("next_step", models.OverSizeLimitNextStep))
 		}
+		if inverted > 0 {
+			// Left out fail-closed because response timestamp preceded request
+			// timestamp (capture-level drops plus stream-level drops).
+			a.logger.Warn(models.InvertedLeftOutSaid,
+				zap.Uint64("test_cases", inverted),
+				zap.String("next_step", models.InvertedLeftOutNextStep))
+		}
 		if unnamedConns > 0 {
 			// Each was passed to the app's listener and none of its calls
 			// recorded: the proxy warned of the agent's first as it came;
@@ -1193,7 +1370,7 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 			// "client" (the stream ended under it).
 			zap.String("ended_by", endedBy),
 			zap.Int("tcs_sent_to_cli", tcsSentSoFar),
-			zap.Int("tcs_suppressed_total", tcsSuppressedSoFar),
+			zap.Int("tcs_suppressed_total", totalSuppressed),
 			// _total is how often each suppressor fired; the spans
 			// are what they were kept as, after overlapping and (past
 			// the cap) joining (syncMock.Spans).
@@ -1260,6 +1437,9 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 			// Served by the app and never handed to this stream: the
 			// ingress that served them stopped first (the WARN above).
 			zap.Uint64("tcs_not_handed_on", notHandedOn),
+			// Left out fail-closed because response timestamp preceded request
+			// timestamp (the WARN above).
+			zap.Uint64("tcs_response_dated_before_request", inverted),
 			// Calls to the app none of which was recorded: the agent could
 			// not name their callers (the WARN above).
 			zap.Uint64("connections_from_unnamed_callers", unnamedConns),
@@ -1279,11 +1459,95 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 	// take hands a test case the ingress built to the hold, or, without one,
 	// to the stream. It reports false once the stream is broken.
 	take := func(t *models.TestCase) bool {
+		if dropIfInverted(t) {
+			return true
+		}
 		if hold == nil {
 			return send(t)
 		}
 		hold.Add(t, "", "")
 		return true
+	}
+	shutdownAbort, shutdownEnding := frameShutdownChannels(r)
+	drainAndEnd := func() {
+		// What the ingress already queued goes first, and what the hold
+		// lets go, then the marker: the client ends its drain on it, not
+		// on a quiet bound that a test case still on its way here could
+		// outlast. What the hold still holds is not final, and is what
+		// the app served after the client's stop (the agent said it held
+		// nothing from before it): the summary counts it.
+	drain:
+		for {
+			if r.Context().Err() != nil {
+				return
+			}
+			select {
+			case t, ok := <-tc:
+				if !ok {
+					break drain
+				}
+				if !take(t) {
+					return
+				}
+			case c := <-notRecorded:
+				if !tellNotRecorded(c) {
+					return
+				}
+			default:
+				break drain
+			}
+		}
+		if r.Context().Err() != nil {
+			return
+		}
+		if hold != nil && !release() {
+			return
+		}
+		// The marker carries what the session lost (the summary's
+		// warnings): a client tears an agent's compose stack down once
+		// its drains end at the markers, and compose can drop the
+		// agent's last log lines with it.
+		header := textproto.MIMEHeader{}
+		header.Set("Content-Disposition", `form-data; name="`+models.StreamEndPart+`"`)
+		part, err := mw.CreatePart(header)
+		if err != nil {
+			streamWriteFailed(a.logger, r, "failed to end the incoming stream with its marker", err)
+			return
+		}
+		notHandedOn, unnamedConns, tlsRelayedConns, drops := sessionLost()
+		inverted, invertedCap := sessionInverted()
+		totalSuppressed := tcsSuppressedSoFar + int(invertedCap)
+		if err := json.NewEncoder(part).Encode(models.StreamEndSummary{
+			TestCasesSent:       tcsSentSoFar,
+			TestCasesSuppressed: totalSuppressed,
+			LeftOutInFlight:     leftOut.LeftOut(),
+			NotRecordedUnderPressure: func() models.PressureSkipSummary {
+				n := syncmgr.Get().NotRecordedUnderPressure().Since(notRecordedBefore)
+				return models.PressureSkipSummary{Requests: n.Total, Connections: n.Connections()}
+			}(),
+			NotHandedOn:        notHandedOn,
+			UnnamedCallerConns: unnamedConns,
+			TLSRelayedConns:    tlsRelayedConns,
+			Unsettled:          tcsUnsettled,
+			MassSuppressed:     massSuppressed(tcsSentSoFar, totalSuppressed),
+			MocksDropped: models.MockDropSummary{
+				ByPressure: drops.Pressure,
+				Capacity:   drops.Capacity,
+				Named:      drops.Named,
+			},
+			NotRecordedOverSizeLimit:      sessionOverSize(),
+			InvertedResponseBeforeRequest: inverted,
+		}); err != nil {
+			streamWriteFailed(a.logger, r, "failed to end the incoming stream with its marker", err)
+			return
+		}
+		flusher.Flush()
+		a.logger.Debug(streamEndMarkerSent,
+			zap.Int("tcs_sent_to_cli", tcsSentSoFar),
+			zap.Uint64("tcs_not_handed_on", notHandedOn),
+			zap.Uint64("connections_from_unnamed_callers", unnamedConns),
+			zap.Uint64("connections_relayed_tls", tlsRelayedConns))
+		endedBy = "end"
 	}
 	for {
 		var tickC <-chan time.Time
@@ -1295,75 +1559,12 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 			a.logger.Debug("Client closed the connection or context was cancelled")
 			return
 		case <-ending:
-			// What the ingress already queued goes first, and what the hold
-			// lets go, then the marker: the client ends its drain on it, not
-			// on a quiet bound that a test case still on its way here could
-			// outlast. What the hold still holds is not final, and is what
-			// the app served after the client's stop (the agent said it held
-			// nothing from before it): the summary counts it.
-		drain:
-			for {
-				select {
-				case t, ok := <-tc:
-					if !ok {
-						break drain
-					}
-					if !take(t) {
-						return
-					}
-				case c := <-notRecorded:
-					if !tellNotRecorded(c) {
-						return
-					}
-				default:
-					break drain
-				}
-			}
-			if hold != nil && !release() {
-				return
-			}
-			// The marker carries what the session lost (the summary's
-			// warnings): a client tears an agent's compose stack down once
-			// its drains end at the markers, and compose can drop the
-			// agent's last log lines with it.
-			header := textproto.MIMEHeader{}
-			header.Set("Content-Disposition", `form-data; name="`+models.StreamEndPart+`"`)
-			part, err := mw.CreatePart(header)
-			if err != nil {
-				streamWriteFailed(a.logger, r, "failed to end the incoming stream with its marker", err)
-				return
-			}
-			notHandedOn, unnamedConns, tlsRelayedConns, drops := sessionLost()
-			if err := json.NewEncoder(part).Encode(models.StreamEndSummary{
-				TestCasesSent:       tcsSentSoFar,
-				TestCasesSuppressed: tcsSuppressedSoFar,
-				LeftOutInFlight:     leftOut.LeftOut(),
-				NotRecordedUnderPressure: func() models.PressureSkipSummary {
-					n := syncmgr.Get().NotRecordedUnderPressure().Since(notRecordedBefore)
-					return models.PressureSkipSummary{Requests: n.Total, Connections: n.Connections()}
-				}(),
-				NotHandedOn:        notHandedOn,
-				UnnamedCallerConns: unnamedConns,
-				TLSRelayedConns:    tlsRelayedConns,
-				Unsettled:          tcsUnsettled,
-				MassSuppressed:     massSuppressed(tcsSentSoFar, tcsSuppressedSoFar),
-				MocksDropped: models.MockDropSummary{
-					ByPressure: drops.Pressure,
-					Capacity:   drops.Capacity,
-					Named:      drops.Named,
-				},
-				NotRecordedOverSizeLimit: sessionOverSize(),
-			}); err != nil {
-				streamWriteFailed(a.logger, r, "failed to end the incoming stream with its marker", err)
-				return
-			}
-			flusher.Flush()
-			a.logger.Debug(streamEndMarkerSent,
-				zap.Int("tcs_sent_to_cli", tcsSentSoFar),
-				zap.Uint64("tcs_not_handed_on", notHandedOn),
-				zap.Uint64("connections_from_unnamed_callers", unnamedConns),
-				zap.Uint64("connections_relayed_tls", tlsRelayedConns))
-			endedBy = "end"
+			drainAndEnd()
+			return
+		case <-shutdownAbort:
+			return
+		case <-shutdownEnding:
+			drainAndEnd()
 			return
 		case <-tickC:
 			if !release() {
@@ -1375,14 +1576,23 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 			}
 		case t, ok := <-tc:
 			if !ok {
-				// Channel closed = recording session over. What the hold
-				// still has goes as its verdicts settle, or its bound ends.
+				// Channel closed = recording session over. Nil out tc so
+				// drainAndEnd() still drains notRecorded if shutdownEnding
+				// fires while held test cases are waiting to settle.
+				tc = nil
+				// What the hold still has goes as its verdicts settle, or its
+				// bound ends (or shutdownEnding fires during server shutdown).
 				for hold != nil && hold.Len() > 0 {
 					if holdTick == nil {
 						holdTick = time.NewTicker(testCaseHoldTick)
 					}
 					select {
 					case <-r.Context().Done():
+						return
+					case <-shutdownAbort:
+						return
+					case <-shutdownEnding:
+						drainAndEnd()
 						return
 					case <-holdTick.C:
 					}
@@ -1394,6 +1604,9 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
+			if dropIfInverted(t) {
+				continue
+			}
 			if hold == nil {
 				if !send(t) {
 					return
@@ -1497,12 +1710,9 @@ func (a *Agent) HandleOutgoing(w http.ResponseWriter, r *http.Request) {
 	// A recording's client that drains this stream after its stop holds it
 	// open until it has: a stop signal waits for that (holdForDrain).
 	defer holdForDrain(r)()
+	defer attachFrameStream(r)()
 
 	a.logger.Debug("Received request to handle outgoing mocks")
-
-	// Headers for a binary gob stream
-	w.Header().Set("Content-Type", "application/x-gob")
-	w.Header().Set("Cache-Control", "no-cache")
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -1529,6 +1739,11 @@ func (a *Agent) HandleOutgoing(w http.ResponseWriter, r *http.Request) {
 
 	a.logger.Debug("Streaming outgoing mocks to client")
 
+	// Headers for a binary gob stream
+	w.Header().Set("Content-Type", "application/x-gob")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
 	// Closed once this stream's client, told the agent holds nothing more
 	// from before its stop, asks the agent to end its streams. Taken before
 	// the headers go out: once they are flushed the client may ask.
@@ -1537,7 +1752,9 @@ func (a *Agent) HandleOutgoing(w http.ResponseWriter, r *http.Request) {
 	// Flush the headers to establish the connection immediately
 	flusher.Flush()
 
-	enc := gob.NewEncoder(w)
+	trackedW, untrackProgress := trackFrameProgress(w, r)
+	defer untrackProgress()
+	enc := gob.NewEncoder(trackedW)
 	// The record log names, once each, the processes its calls came from
 	// (starts.Registry.StampOrigin).
 	starts.Default.SetLogger(a.logger)
@@ -1592,33 +1809,48 @@ func (a *Agent) HandleOutgoing(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 		return true
 	}
+	shutdownAbort, shutdownEnding := frameShutdownChannels(r)
+	drainAndEnd := func() {
+		// What the channel already holds goes first, then the marker:
+		// the client ends its drain on the marker, not on a quiet bound
+		// that a mock still on its way here could outlast.
+	drain:
+		for {
+			if r.Context().Err() != nil {
+				return
+			}
+			select {
+			case m, ok := <-mockChan:
+				if !ok {
+					break drain
+				}
+				if !put(m) {
+					return
+				}
+			default:
+				break drain
+			}
+		}
+		if r.Context().Err() != nil {
+			return
+		}
+		if err := enc.Encode(&models.Mock{Kind: models.StreamEndKind}); err != nil {
+			a.logger.Debug("could not end the outgoing stream with its marker", zap.Error(err))
+			return
+		}
+		flusher.Flush()
+	}
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-ending:
-			// What the channel already holds goes first, then the marker:
-			// the client ends its drain on the marker, not on a quiet bound
-			// that a mock still on its way here could outlast.
-		drain:
-			for {
-				select {
-				case m, ok := <-mockChan:
-					if !ok {
-						break drain
-					}
-					if !put(m) {
-						return
-					}
-				default:
-					break drain
-				}
-			}
-			if err := enc.Encode(&models.Mock{Kind: models.StreamEndKind}); err != nil {
-				a.logger.Debug("could not end the outgoing stream with its marker", zap.Error(err))
-				return
-			}
-			flusher.Flush()
+			drainAndEnd()
+			return
+		case <-shutdownAbort:
+			return
+		case <-shutdownEnding:
+			drainAndEnd()
 			return
 		case m, ok := <-mockChan:
 			if !ok {
@@ -1635,8 +1867,8 @@ func (a *Agent) HandleMappings(w http.ResponseWriter, r *http.Request) {
 	// A recording's client that drains this stream after its stop holds it
 	// open until it has: a stop signal waits for that (holdForDrain).
 	defer holdForDrain(r)()
+	defer attachFrameStream(r)()
 	a.logger.Debug("Received request to handle mappings stream")
-	w.Header().Set("Content-Type", "application/json")
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
@@ -1649,6 +1881,10 @@ func (a *Agent) HandleMappings(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 
 	// Closed once this stream's client, told the agent holds nothing more
 	// from before its stop, mappings included, asks the agent to end its
@@ -1664,44 +1900,67 @@ func (a *Agent) HandleMappings(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	enc := json.NewEncoder(w)
+	trackedW, untrackProgress := trackFrameProgress(w, r)
+	defer untrackProgress()
+	enc := json.NewEncoder(trackedW)
+	put := func(mapping models.TestMockMapping) bool {
+		if err := enc.Encode(mapping); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
 
+	shutdownAbort, shutdownEnding := frameShutdownChannels(r)
+	drainAndEnd := func() {
+		// What the channel already holds goes first, then the marker:
+		// the client ends its mapping drain on it, not on a quiet bound
+		// that a mapping still on its way here could outlast.
+	drain:
+		for {
+			if r.Context().Err() != nil {
+				return
+			}
+			select {
+			case mapping, ok := <-mappingChan:
+				if !ok {
+					break drain
+				}
+				if !put(mapping) {
+					return
+				}
+			default:
+				break drain
+			}
+		}
+		if r.Context().Err() != nil {
+			return
+		}
+		if err := enc.Encode(models.TestMockMapping{StreamEnd: true}); err != nil {
+			a.logger.Debug("could not end the mapping stream with its marker", zap.Error(err))
+			return
+		}
+		flusher.Flush()
+	}
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-ending:
-			// What the channel already holds goes first, then the marker:
-			// the client ends its mapping drain on it, not on a quiet bound
-			// that a mapping still on its way here could outlast.
-		drain:
-			for {
-				select {
-				case mapping, ok := <-mappingChan:
-					if !ok {
-						break drain
-					}
-					if err := enc.Encode(mapping); err != nil {
-						return
-					}
-				default:
-					break drain
-				}
-			}
-			if err := enc.Encode(models.TestMockMapping{StreamEnd: true}); err != nil {
-				a.logger.Debug("could not end the mapping stream with its marker", zap.Error(err))
-				return
-			}
-			flusher.Flush()
+			drainAndEnd()
+			return
+		case <-shutdownAbort:
+			return
+		case <-shutdownEnding:
+			drainAndEnd()
 			return
 		case mapping, ok := <-mappingChan:
 			if !ok {
 				return
 			}
-			if err := enc.Encode(mapping); err != nil {
+			if !put(mapping) {
 				return
 			}
-			flusher.Flush()
 		}
 	}
 }
