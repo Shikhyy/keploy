@@ -19,6 +19,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
@@ -37,8 +38,10 @@ import (
 //   - keploy.yml's noise: header names (test.globalNoise header), url
 //     patterns (url) and request-body paths (requestbody: each names whole
 //     fields, never part of a field's name, matcher.NoiseLookup);
-//   - the static header list, minus the credentials and the payload hash
-//     (models.ProvenFlakyHeaderNoise);
+//   - the static header list, split into presence-and-value noise
+//     (models.ProvenFlakyPresenceExcusedHeaderNoise) and value-only signature
+//     noise (models.ProvenFlakyValueOnlyHeaderNoise), minus credentials and the
+//     payload hash;
 //   - what was learned onto the mock (MockSpec.ReqBodyNoise): by the learn
 //     step, which names a field by its exact place (body.items[0].id,
 //     header.<name>, url.query.<name>, url.path.<i>), or by the request-body
@@ -65,8 +68,12 @@ import (
 // reads; each mock adds its own learned noise and obfuscated values.
 type strictNoise struct {
 	// header holds the lowercased header names never compared: keploy.yml's
-	// entries with no patterns and the static list's.
+	// entries with no patterns and the presence-safe static list's.
 	header map[string]bool
+	// headerValueOnly holds lowercased header names whose values are ignored
+	// when present on both recorded and live requests, while presence is still
+	// strictly enforced on both sides.
+	headerValueOnly map[string]bool
 	// headerPats are keploy.yml's header entries with patterns, by
 	// lowercased name: such a header is compared unless its recorded and
 	// its live value each match one.
@@ -80,6 +87,18 @@ type strictNoise struct {
 	// each recording (declaredIn): its clock rules are checked as reads of
 	// the clock (clocksWith). The zero value declares none.
 	declaredRules
+	// absent is the store's optional AbsentPropagatedMatcher capability for
+	// deterministic absent-propagated-header excusal.
+	absent integrations.AbsentPropagatedMatcher
+	// absentVerdict is the store's optional AbsentVerdictMatcher capability
+	// returning three-state Rule 1 verdicts (excused / refused / not-governed).
+	absentVerdict integrations.AbsentVerdictMatcher
+	// absentNames is the store's optional AbsentNamesMatcher capability for
+	// per-test ExcusedAbsentHeaderNames and per-test-ID attribution.
+	absentNames integrations.AbsentNamesMatcher
+	// absentBucket is the parsed "requestheader" noise bucket ("may be absent"
+	// only; never affects present-header value comparison).
+	absentBucket models.RequestHeaderAbsentNoise
 }
 
 // guardsPlace reports whether keploy.yml's entry with patterns names the
@@ -115,11 +134,65 @@ func (h *HTTP) newStrictNoise(headerNoise, bodyNoise map[string][]string, urlNoi
 	return n
 }
 
+func (h *HTTP) newStrictNoiseFor(ctx context.Context, input *req, headerNoise, bodyNoise map[string][]string, urlNoise []string) strictNoise {
+	return h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withValueOnly(headerValueOnlyFor(ctx, input))
+}
+
+func (n strictNoise) withValueOnly(m map[string]bool) strictNoise {
+	n.headerValueOnly = m
+	return n
+}
+
 // withSources is n reading what db's scope table declares of each
 // recording (declaredIn).
 func (n strictNoise) withSources(db integrations.MockMemDb) strictNoise {
 	n.declaredRules = declaredIn(db)
+	if ap, ok := db.(integrations.AbsentPropagatedMatcher); ok {
+		n.absent = ap
+	}
+	if av, ok := db.(integrations.AbsentVerdictMatcher); ok {
+		n.absentVerdict = av
+	}
+	if an, ok := db.(integrations.AbsentNamesMatcher); ok {
+		n.absentNames = an
+	}
 	return n
+}
+
+func (n strictNoise) withAbsentBucket(b models.RequestHeaderAbsentNoise) strictNoise {
+	n.absentBucket = b
+	return n
+}
+
+func (n strictNoise) absentVerdictFor(m *models.Mock) func(key, recVal string) integrations.AbsentHeaderVerdict {
+	if n.absentVerdict != nil {
+		return n.absentVerdict.AbsentVerdict(m)
+	}
+	if n.absent != nil {
+		if okFn := n.absent.AbsentOK(m); okFn != nil {
+			return func(key, recVal string) integrations.AbsentHeaderVerdict {
+				if okFn(key, recVal) {
+					return integrations.AbsentVerdictExcused
+				}
+				return integrations.AbsentVerdictNotGoverned
+			}
+		}
+	}
+	return nil
+}
+
+func (n strictNoise) absentNameOK() func(key string) bool {
+	if n.absentNames != nil && n.absentNames.HasAbsentNames() {
+		return n.absentNames.AbsentNameOK
+	}
+	return nil
+}
+
+func (n strictNoise) effectiveAbsentBucket(ctx context.Context) models.RequestHeaderAbsentNoise {
+	if !n.absentBucket.Empty() {
+		return n.absentBucket
+	}
+	return absentHeaderBucketFrom(ctx)
 }
 
 // declaredRules are what keploy mock replay's scope table declares of a
@@ -253,6 +326,12 @@ type strictKnown struct {
 	// (background_mark.go), read as learned noise is (never bypassing
 	// type/shape, pattern guards, or declared clock rules); nil otherwise.
 	but map[string]bool
+	// envCtx carries the connection context's auto-replay admission env
+	// rewrites (nil outside auto-replay).
+	envCtx context.Context
+	// mockMeta carries the candidate mock's Spec.Metadata for deterministic
+	// outgoing header excusal checks (nil when absent).
+	mockMeta map[string]string
 }
 
 // clocksOf is what the learn step learned of m as reads of the
@@ -529,6 +608,7 @@ func newStrictKnown(m *models.Mock, n strictNoise, but map[string]bool) strictKn
 		declared: declaredClockFields(m, n.declaredRules),
 		mock:     m.Name,
 		but:      but,
+		mockMeta: m.Spec.Metadata,
 	}
 }
 
@@ -540,18 +620,17 @@ func strictDiff(ctx context.Context, input *req, live destination, m *models.Moc
 	return strictDiffWith(ctx, input, live, m, n, nil, nil)
 }
 
-// strictDiffWith is strictDiff with exact leaf places in but excused (as
-// learned noise is, never bypassing type, presence, pattern guards, or
-// declared clock rules) and, when bgSpans is non-nil, learned clock reads
-// checked against bgSpans (learn.CallSpansOf, bounded by the set's begin,
-// never by a serve) instead of learn.ClockSpanOf.
-func strictDiffWith(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, but map[string]bool, bgSpans []learn.Span) []strictField {
+// strictHeadDiff compares only the request head (method, destination, path,
+// query, and headers) without inspecting the request body. Used during the
+// pre-100-continue probe to check whether an earlier accepted recording matches
+// the incoming Expect: 100-continue request head before its body is read.
+func strictHeadDiff(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise) []strictField {
 	r := m.Spec.HTTPReq
 	if r == nil {
 		return []strictField{field(models.MockFieldDiff{Path: "method", Kind: models.DiffKindMissingInMock, Actual: input.method})}
 	}
-	strictDiffs.Add(1)
-	k := newStrictKnown(m, n, but)
+	k := newStrictKnown(m, n, nil)
+	k.envCtx = ctx
 	var out []strictField
 	if string(r.Method) != input.method {
 		out = append(out, field(valueDiff("method", string(r.Method), input.method)))
@@ -567,7 +646,39 @@ func strictDiffWith(ctx context.Context, input *req, live destination, m *models
 	}
 	out = append(out, k.pathDiffs(recPath, livePath)...)
 	out = append(out, k.queryDiffs(recQuery, liveQuery)...)
-	out = append(out, k.headerDiffs(r.Header, input.header, input.sentBody())...)
+	out = append(out, k.headerDiffsWithVerdict(r.Header, input.header, input.sentBody(), k.n.absentVerdictFor(m), liveHost(input))...)
+	return out
+}
+
+// strictDiffWith is strictDiff with exact leaf places in but excused (as
+// learned noise is, never bypassing type, presence, pattern guards, or
+// declared clock rules) and, when bgSpans is non-nil, learned clock reads
+// checked against bgSpans (learn.CallSpansOf, bounded by the set's begin,
+// never by a serve) instead of learn.ClockSpanOf.
+func strictDiffWith(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, but map[string]bool, bgSpans []learn.Span) []strictField {
+	r := m.Spec.HTTPReq
+	if r == nil {
+		return []strictField{field(models.MockFieldDiff{Path: "method", Kind: models.DiffKindMissingInMock, Actual: input.method})}
+	}
+	strictDiffs.Add(1)
+	k := newStrictKnown(m, n, but)
+	k.envCtx = ctx
+	var out []strictField
+	if string(r.Method) != input.method {
+		out = append(out, field(valueDiff("method", string(r.Method), input.method)))
+	}
+	for _, d := range destinationDiff(live, m) {
+		out = append(out, field(d))
+	}
+	recPath, recQuery := recordedStrictURL(m)
+	livePath := ""
+	var liveQuery url.Values
+	if input.url != nil {
+		livePath, liveQuery = input.url.Path, input.url.Query()
+	}
+	out = append(out, k.pathDiffs(recPath, livePath)...)
+	out = append(out, k.queryDiffs(recQuery, liveQuery)...)
+	out = append(out, k.headerDiffsWithVerdict(r.Header, input.header, input.sentBody(), k.n.absentVerdictFor(m), liveHost(input))...)
 	out = append(out, k.bodyDiffs(r, input)...)
 	if bgSpans != nil {
 		return append(out, k.clockDiffsIn(ctx, input, m, bgSpans)...)
@@ -582,7 +693,7 @@ func strictDiffWith(ctx context.Context, input *req, live destination, m *models
 // route, clockDiffs (which walkOnly drops for off-route recordings) cannot
 // affect the result, and comparison stops as soon as the accumulated non-clock
 // differences reach limit.
-func strictDiffOffRoute(input *req, live destination, livePath string, liveQuery url.Values, m *models.Mock, n strictNoise, limit int) ([]strictField, bool) {
+func strictDiffOffRoute(ctx context.Context, input *req, live destination, livePath string, liveQuery url.Values, m *models.Mock, n strictNoise, limit int) ([]strictField, bool) {
 	r := m.Spec.HTTPReq
 	if r == nil {
 		if limit > 0 && 1 >= limit {
@@ -601,7 +712,7 @@ func strictDiffOffRoute(input *req, live destination, livePath string, liveQuery
 	if limit > 0 && len(out) >= limit {
 		return nil, false
 	}
-	k := strictKnown{n: n, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules)}
+	k := strictKnown{n: n, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules), envCtx: ctx, mockMeta: m.Spec.Metadata}
 	recPath, recQuery := recordedStrictURL(m)
 	out = append(out, k.pathDiffs(recPath, livePath)...)
 	if limit > 0 && len(out) >= limit {
@@ -611,7 +722,7 @@ func strictDiffOffRoute(input *req, live destination, livePath string, liveQuery
 	if limit > 0 && len(out) >= limit {
 		return nil, false
 	}
-	out = append(out, k.headerDiffs(r.Header, input.header, input.sentBody())...)
+	out = append(out, k.headerDiffsWithVerdict(r.Header, input.header, input.sentBody(), k.n.absentVerdictFor(m), liveHost(input))...)
 	if limit > 0 && len(out) >= limit {
 		return nil, false
 	}
@@ -1013,23 +1124,44 @@ func recordedURL(r *models.HTTPReq) (string, url.Values) {
 // noise is masked in both (urlPath); a segment the mock learned
 // (url.path.<i>) may differ (segmentMayDiffer).
 func (k strictKnown) pathDiffs(rec, live string) []strictField {
+	diffs, _ := k.pathDiffsInternal(rec, live, false)
+	return diffs
+}
+
+func (k strictKnown) pathDiffsWithExcusals(rec, live string) ([]strictField, []envrewrite.FieldExcusal) {
+	return k.pathDiffsInternal(rec, live, true)
+}
+
+func (k strictKnown) pathDiffsInternal(rec, live string, collect bool) ([]strictField, []envrewrite.FieldExcusal) {
 	if rec == live {
-		return nil
+		return nil, nil
 	}
 	r, l := k.urlPathOf(rec), k.urlPathOf(live)
 	if len(r.segs) == len(l.segs) {
 		same, read := true, k.pathReadings(r)
+		var pathKeys []string
+		pathExcused := false
 		for i := range r.segs {
 			if r.segs[i] != l.segs[i] && !k.segmentMayDiffer(i, r, l, read) {
+				if keys, ok := envrewrite.MatchValue(k.envCtx, r.segs[i], l.segs[i]); ok {
+					if collect {
+						pathExcused = true
+						pathKeys = append(pathKeys, keys...)
+					}
+					continue
+				}
 				same = false
 				break
 			}
 		}
 		if same {
-			return nil
+			if collect && pathExcused {
+				return nil, []envrewrite.FieldExcusal{envrewrite.SubstitutedFieldExcusal("path", pathKeys)}
+			}
+			return nil, nil
 		}
 	}
-	return []strictField{field(valueDiff("path", rec, live))}
+	return []strictField{field(valueDiff("path", rec, live))}, nil
 }
 
 // segmentMayDiffer reports whether the path segment at i may differ from its
@@ -1290,6 +1422,15 @@ func marksAt(marks [][]bool, i int) []bool {
 // presigned URL's signing parameters are read by their grammar
 // (presignedDiffs).
 func (k strictKnown) queryDiffs(rec, live url.Values) []strictField {
+	diffs, _ := k.queryDiffsInternal(rec, live, false)
+	return diffs
+}
+
+func (k strictKnown) queryDiffsWithExcusals(rec, live url.Values) ([]strictField, []envrewrite.FieldExcusal) {
+	return k.queryDiffsInternal(rec, live, true)
+}
+
+func (k strictKnown) queryDiffsInternal(rec, live url.Values, collect bool) ([]strictField, []envrewrite.FieldExcusal) {
 	byGrammar, signing := presignedDiffs(rec, live)
 	names := map[string]bool{}
 	for name := range rec {
@@ -1299,6 +1440,7 @@ func (k strictKnown) queryDiffs(rec, live url.Values) []strictField {
 		names[name] = true
 	}
 	var out []strictField
+	var excusals []envrewrite.FieldExcusal
 	for _, name := range sortedNames(names) {
 		if strings.HasPrefix(strings.ToLower(name), "keploy") {
 			continue
@@ -1314,6 +1456,14 @@ func (k strictKnown) queryDiffs(rec, live url.Values) []strictField {
 		path, shape := "query."+name, "query."+shapeKey(name)
 		switch {
 		case !inLive:
+			if len(rv) == 1 {
+				if keys, ok := envrewrite.MatchEmptied(k.envCtx, rv[0]); ok {
+					if collect {
+						excusals = append(excusals, envrewrite.EmptiedFieldExcusal(path, keys))
+					}
+					continue
+				}
+			}
 			out = append(out, shaped(path, shape, models.DiffKindMissingInLive, strings.Join(rv, ", "), ""))
 			continue
 		case !inRec:
@@ -1323,12 +1473,20 @@ func (k strictKnown) queryDiffs(rec, live url.Values) []strictField {
 		if sameMembers(maskValues(rv, k.n.url), maskValues(lv, k.n.url)) {
 			continue
 		}
+		if len(rv) == 1 && len(lv) == 1 {
+			if keys, ok := envrewrite.MatchValue(k.envCtx, rv[0], lv[0]); ok {
+				if collect {
+					excusals = append(excusals, envrewrite.SubstitutedFieldExcusal(path, keys))
+				}
+				continue
+			}
+		}
 		if len(rv) == 1 && len(lv) == 1 && k.learnedAt("url.query."+name, "") {
 			continue
 		}
 		out = append(out, shaped(path, shape, models.DiffKindValueChanged, strings.Join(rv, ", "), strings.Join(lv, ", ")))
 	}
-	return out
+	return out, excusals
 }
 
 // headerDiffs compares two header sets: the same headers, each with the same
@@ -1340,7 +1498,35 @@ func (k strictKnown) queryDiffs(rec, live url.Values) []strictField {
 // difference; User-Agent by its first product token's name; Authorization by
 // its SigV4 parts, and x-amz-content-sha256 with sent, the body the client
 // sent (strict_sigv4.go).
-func (k strictKnown) headerDiffs(rec map[string]string, live http.Header, sent []byte) []strictField {
+func adaptAbsentOK(absentOK func(key, recVal string) bool) func(key, recVal string) integrations.AbsentHeaderVerdict {
+	if absentOK == nil {
+		return nil
+	}
+	return func(key, recVal string) integrations.AbsentHeaderVerdict {
+		if absentOK(key, recVal) {
+			return integrations.AbsentVerdictExcused
+		}
+		return integrations.AbsentVerdictNotGoverned
+	}
+}
+
+func (k strictKnown) headerDiffs(rec map[string]string, live http.Header, sent []byte, absentOK func(key, recVal string) bool) []strictField {
+	diffs, _ := k.headerDiffsWithExcusalsVerdict(rec, live, sent, adaptAbsentOK(absentOK), "")
+	return diffs
+}
+
+func (k strictKnown) headerDiffsWithExcusals(rec map[string]string, live http.Header, sent []byte, absentOK func(key, recVal string) bool) ([]strictField, []envrewrite.HeaderExcusal) {
+	return k.headerDiffsWithExcusalsVerdict(rec, live, sent, adaptAbsentOK(absentOK), "")
+}
+
+func (k strictKnown) headerDiffsWithVerdict(rec map[string]string, live http.Header, sent []byte, absentVerdict func(key, recVal string) integrations.AbsentHeaderVerdict, host string) []strictField {
+	diffs, _ := k.headerDiffsWithExcusalsVerdict(rec, live, sent, absentVerdict, host)
+	return diffs
+}
+
+func (k strictKnown) headerDiffsWithExcusalsVerdict(rec map[string]string, live http.Header, sent []byte, absentVerdict func(key, recVal string) integrations.AbsentHeaderVerdict, host string) ([]strictField, []envrewrite.HeaderExcusal) {
+	absentNames := k.n.absentNameOK()
+	absentBucket := k.n.effectiveAbsentBucket(k.envCtx)
 	recH := make(map[string]string, len(rec))
 	for _, name := range sortedStringKeys(rec) {
 		ln := strings.ToLower(name)
@@ -1361,8 +1547,12 @@ func (k strictKnown) headerDiffs(rec map[string]string, live http.Header, sent [
 		names[n] = true
 	}
 	var out []strictField
+	var excusals []envrewrite.HeaderExcusal
 	for _, name := range sortedNames(names) {
 		if name == "host" || name == "content-length" || strings.HasPrefix(name, "keploy") || k.n.header[name] {
+			continue
+		}
+		if name == "transfer-encoding" && expectContinueRefusedOnly(k.envCtx) {
 			continue
 		}
 		rv, inRec := recH[name]
@@ -1379,14 +1569,52 @@ func (k strictKnown) headerDiffs(rec map[string]string, live http.Header, sent [
 		}
 		switch {
 		case !inLive:
+			// Explicit keploy.yml pattern guards take precedence over all
+			// automatic excusals (agent_headers, env_rewrite, per-test list,
+			// and requestheader bucket), matching the !inRec, value-diff,
+			// learned-noise, and JWT-claim branches.
+			// Note: per-test list and requestheader bucket apply ONLY here
+			// (!inLive: "absent is OK"); when a header IS present in live, its
+			// value is still compared strictly below.
+			if !guarded {
+				verdict := integrations.AbsentVerdictNotGoverned
+				if absentVerdict != nil {
+					verdict = absentVerdict(name, rv)
+				}
+				if verdict == integrations.AbsentVerdictExcused {
+					continue
+				}
+				if ex, ok := envrewrite.MatchOutgoingHeader(k.envCtx, name, rv, "", true, false, k.mockMeta); ok {
+					excusals = append(excusals, ex)
+					continue
+				}
+				if verdict != integrations.AbsentVerdictRefused && !envrewrite.RecognizesOutgoingHeader(k.envCtx, name, rv, k.mockMeta) {
+					if (absentNames != nil && absentNames(name)) || absentBucket.Excuses(name, host) {
+						continue
+					}
+				}
+			}
 			f := field(models.MockFieldDiff{Path: path, Kind: models.DiffKindMissingInLive, Expected: rv})
 			refuse(&f, mismatch.ShapesOf(valueShape(nil, false)), mismatch.ValueShapes{})
 			out = append(out, f)
 			continue
 		case !inRec:
-			f := field(models.MockFieldDiff{Path: path, Kind: models.DiffKindMissingInMock, Actual: strings.Join(lvs, ",")})
+			lv := strings.Join(lvs, ",")
+			if !guarded {
+				if ex, ok := envrewrite.MatchOutgoingHeader(k.envCtx, name, "", lv, false, true, k.mockMeta); ok {
+					excusals = append(excusals, ex)
+					continue
+				}
+			}
+			f := field(models.MockFieldDiff{Path: path, Kind: models.DiffKindMissingInMock, Actual: lv})
 			refuse(&f, mismatch.ValueShapes{}, mismatch.ShapesOf(valueShape(nil, false)))
 			out = append(out, f)
+			continue
+		}
+		// Both recorded and live carry this header. If auto value-only noise
+		// covers it (and keploy.yml did not guard it with value patterns),
+		// ignore its rotated value while keeping the presence check above.
+		if !guarded && k.n.headerValueOnly[name] {
 			continue
 		}
 		lv := strings.Join(lvs, ",")
@@ -1451,15 +1679,126 @@ func (k strictKnown) headerDiffs(rec map[string]string, live http.Header, sent [
 		}
 		switch name {
 		case "x-amz-content-sha256":
-			if samePayloadHash(rv, lvs, sent) {
+			if expectContinueRefusedOnly(k.envCtx) {
+				if strings.EqualFold(strings.TrimSpace(rv), strings.TrimSpace(strings.Join(lvs, ","))) {
+					continue
+				}
+			} else if samePayloadHash(rv, lvs, sent) {
 				continue
 			}
 		default:
 			if sameHeaderValue(name, rv, lvs) {
 				continue
 			}
+			if !guarded {
+				if ex, ok := envrewrite.MatchOutgoingHeader(k.envCtx, name, rv, lv, true, true, k.mockMeta); ok {
+					excusals = append(excusals, ex)
+					continue
+				}
+			}
 		}
 		out = append(out, patternField(field(valueDiff(path, rv, lv))))
+	}
+	return out, excusals
+}
+
+// excusedAbsentHeadersForStrict returns the lowercased names of recorded
+// headers absent from live that absentOK excused under strict comparison
+// (skipping host, content-length, keploy*, patternless header noise, and
+// pattern-guarded headerPats entries).
+func excusedAbsentHeadersForStrict(mock *models.Mock, live http.Header, strictHeaderNoise map[string]bool, strictHeaderPats map[string][]*regexp.Regexp, absentOK func(key, recVal string) bool) []string {
+	if absentOK == nil || mock == nil || mock.Spec.HTTPReq == nil || len(mock.Spec.HTTPReq.Header) == 0 {
+		return nil
+	}
+	liveKeys := make(map[string]struct{}, len(live))
+	for k := range live {
+		liveKeys[strings.ToLower(k)] = struct{}{}
+	}
+	var excused []string
+	seen := make(map[string]struct{})
+	for _, k := range sortedStringKeys(mock.Spec.HTTPReq.Header) {
+		lk := strings.ToLower(k)
+		if _, dup := seen[lk]; dup {
+			continue
+		}
+		seen[lk] = struct{}{}
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || strictHeaderNoise[lk] {
+			continue
+		}
+		if _, guarded := strictHeaderPats[lk]; guarded {
+			continue
+		}
+		if _, inLive := liveKeys[lk]; inLive {
+			continue
+		}
+		if absentOK(lk, mock.Spec.HTTPReq.Header[k]) {
+			excused = append(excused, lk)
+		}
+	}
+	return excused
+}
+
+// excusedAbsentHeaderNamesForStrict returns the per-test-list ("list") and
+// requestheader-bucket ("bucket") absent-header excusals used when serving
+// mock under strict comparison, honoring Rule 1/2/3 refusal finality and
+// skipping pattern-guarded headers.
+func excusedAbsentHeaderNamesForStrict(ctx context.Context, mock *models.Mock, live http.Header, host string, strictHeaderNoise map[string]bool, strictHeaderPats map[string][]*regexp.Regexp, absentVerdict func(key, recVal string) integrations.AbsentHeaderVerdict, absentNames func(key string) bool, absentBucket models.RequestHeaderAbsentNoise) []models.ExcusedAbsentHeader {
+	if (absentNames == nil && absentBucket.Empty()) || mock == nil || mock.Spec.HTTPReq == nil || len(mock.Spec.HTTPReq.Header) == 0 {
+		return nil
+	}
+	liveKeys := make(map[string]struct{}, len(live))
+	for k := range live {
+		liveKeys[strings.ToLower(k)] = struct{}{}
+	}
+	var out []models.ExcusedAbsentHeader
+	seen := make(map[string]struct{})
+	for _, k := range sortedStringKeys(mock.Spec.HTTPReq.Header) {
+		lk := strings.ToLower(k)
+		if _, dup := seen[lk]; dup {
+			continue
+		}
+		seen[lk] = struct{}{}
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || strictHeaderNoise[lk] {
+			continue
+		}
+		if lk == "transfer-encoding" && expectContinueRefusedOnly(ctx) {
+			continue
+		}
+		if _, guarded := strictHeaderPats[lk]; guarded {
+			continue
+		}
+		if _, inLive := liveKeys[lk]; inLive {
+			continue
+		}
+		rv := mock.Spec.HTTPReq.Header[k]
+		verdict := integrations.AbsentVerdictNotGoverned
+		if absentVerdict != nil {
+			verdict = absentVerdict(lk, rv)
+		}
+		if verdict == integrations.AbsentVerdictExcused || verdict == integrations.AbsentVerdictRefused {
+			continue
+		}
+		if _, excused := envrewrite.MatchOutgoingHeader(ctx, k, rv, "", true, false, mock.Spec.Metadata); excused {
+			continue
+		}
+		if envrewrite.RecognizesOutgoingHeader(ctx, k, rv, mock.Spec.Metadata) {
+			continue
+		}
+		if absentNames != nil && absentNames(lk) {
+			out = append(out, models.ExcusedAbsentHeader{
+				Name:   lk,
+				Source: models.ExcusedAbsentHeaderSourceList,
+				Host:   host,
+			})
+			continue
+		}
+		if absentBucket.Excuses(lk, host) {
+			out = append(out, models.ExcusedAbsentHeader{
+				Name:   lk,
+				Source: models.ExcusedAbsentHeaderSourceBucket,
+				Host:   host,
+			})
+		}
 	}
 	return out
 }
@@ -1521,16 +1860,76 @@ func maskValues(vals []string, noise []*regexp.Regexp) []string {
 	return out
 }
 
+// bodyEnvTracker collects value-free env-rewrite keys that excused request
+// body differences on a winning mock (nil during candidate evaluation so the
+// hot path allocates nothing).
+type bodyEnvTracker struct {
+	subKeys []string
+	empKeys []string
+}
+
+func (t *bodyEnvTracker) addSub(keys []string) {
+	if t != nil {
+		t.subKeys = append(t.subKeys, keys...)
+	}
+}
+
+func (t *bodyEnvTracker) addEmp(keys []string) {
+	if t != nil {
+		t.empKeys = append(t.empKeys, keys...)
+	}
+}
+
+func (t *bodyEnvTracker) empty() bool {
+	return t == nil || (len(t.subKeys) == 0 && len(t.empKeys) == 0)
+}
+
+func (t *bodyEnvTracker) excusals() []envrewrite.FieldExcusal {
+	if t.empty() {
+		return nil
+	}
+	switch {
+	case len(t.subKeys) > 0 && len(t.empKeys) > 0:
+		sub := envrewrite.SubstitutedFieldExcusal("body", t.subKeys)
+		emp := envrewrite.EmptiedFieldExcusal("body", t.empKeys)
+		return []envrewrite.FieldExcusal{{
+			Field:  "body",
+			Rule:   "pod_identity_value",
+			Reason: sub.Reason + "; " + emp.Reason,
+		}}
+	case len(t.subKeys) > 0:
+		return []envrewrite.FieldExcusal{envrewrite.SubstitutedFieldExcusal("body", t.subKeys)}
+	default:
+		return []envrewrite.FieldExcusal{envrewrite.EmptiedFieldExcusal("body", t.empKeys)}
+	}
+}
+
 // bodyDiffs compares two bodies, by the recording's media type: a form or a
 // multipart form field by field, JSON field by field and element by element,
 // anything else byte for byte.
 func (k strictKnown) bodyDiffs(r *models.HTTPReq, input *req) []strictField {
+	return k.bodyDiffsTracked(r, input, nil)
+}
+
+func (k strictKnown) bodyDiffsWithExcusals(r *models.HTTPReq, input *req) ([]strictField, []envrewrite.FieldExcusal) {
+	var track bodyEnvTracker
+	diffs := k.bodyDiffsTracked(r, input, &track)
+	return diffs, track.excusals()
+}
+
+func (k strictKnown) bodyDiffsTracked(r *models.HTTPReq, input *req, track *bodyEnvTracker) []strictField {
+	if r.BodyUndecoded {
+		if bytes.Equal(r.BodyRaw, input.body) {
+			return nil
+		}
+		return []strictField{bodyChanged()}
+	}
 	rec, live := []byte(r.Body), input.body
 	if bytes.Equal(rec, live) {
 		return nil
 	}
 	recCT := headerValue(r.Header, "Content-Type")
-	form := mediaTypeKey(recCT) == "application/x-www-form-urlencoded"
+	form := mediaTypeKey(recCT) == "application/x-www-form-urlencoded" && !variables.IsJSONDoc(string(rec)) && !variables.IsJSONDoc(string(live))
 	// A whole recorded body the obfuscator's patterns match is one value it
 	// redacted, but for a form of one key whose value it redacted by its key
 	// (oneKeyRedacted): that form is read key by key, as any other, so
@@ -1540,7 +1939,7 @@ func (k strictKnown) bodyDiffs(r *models.HTTPReq, input *req) []strictField {
 	}
 	switch {
 	case form:
-		return k.formDiffs(r.Body, string(live))
+		return k.formDiffsTracked(r.Body, string(live), track)
 	case mediaTypeKey(recCT) == "multipart/form-data":
 		return k.multipartDiffs(recCT, r.Body, input.header.Get("Content-Type"), live)
 	}
@@ -1548,8 +1947,12 @@ func (k strictKnown) bodyDiffs(r *models.HTTPReq, input *req) []strictField {
 	lv, lok := decodeJSONDoc(live)
 	if rok && lok {
 		var out []strictField
-		k.jsonDiffs(rv, lv, "body", "", "body", false, &out)
+		k.jsonDiffsTracked(rv, lv, "body", "", "body", false, &out, track)
 		return out
+	}
+	if keys, ok := envrewrite.MatchValue(k.envCtx, string(rec), string(live)); ok {
+		track.addSub(keys)
+		return nil
 	}
 	return []strictField{bodyChanged()}
 }
@@ -1562,6 +1965,10 @@ func bodyChanged() strictField {
 // formDiffs compares two form bodies key by key: the same keys, each with the
 // same values, a repeated key's in any order, as the learn step reads them.
 func (k strictKnown) formDiffs(rec, live string) []strictField {
+	return k.formDiffsTracked(rec, live, nil)
+}
+
+func (k strictKnown) formDiffsTracked(rec, live string, track *bodyEnvTracker) []strictField {
 	rf, rerr := url.ParseQuery(rec)
 	lf, lerr := url.ParseQuery(live)
 	if rerr != nil || lerr != nil {
@@ -1588,6 +1995,12 @@ func (k strictKnown) formDiffs(rec, live string) []strictField {
 		}
 		switch {
 		case !inLive:
+			if len(rv) == 1 && !k.guards(key) {
+				if keys, ok := envrewrite.MatchEmptied(k.envCtx, rv[0]); ok {
+					track.addEmp(keys)
+					continue
+				}
+			}
 			out = append(out, k.oneSided(key, shape, models.DiffKindMissingInLive, "live", nil))
 			continue
 		case !inRec:
@@ -1599,6 +2012,12 @@ func (k strictKnown) formDiffs(rec, live string) []strictField {
 		guarded := k.guards(key)
 		if sameMembers(rv, lv) || !guarded && (k.learnedAt(path, "") || redacted[key]) {
 			continue
+		}
+		if !guarded && len(rv) == 1 && len(lv) == 1 {
+			if keys, ok := envrewrite.MatchValue(k.envCtx, rv[0], lv[0]); ok {
+				track.addSub(keys)
+				continue
+			}
 		}
 		// A JWT whose claims hold times the learn step learned is held to
 		// that check (claimsHeld), of the key's values as the learn step
@@ -1819,6 +2238,10 @@ func decodeJSONDoc(b []byte) (interface{}, bool) {
 // scalar by value. learned: a container the mock learned holds this value, so
 // only its type is compared.
 func (k strictKnown) jsonDiffs(r, l interface{}, exact, risk, shape string, learned bool, out *[]strictField) {
+	k.jsonDiffsTracked(r, l, exact, risk, shape, learned, out, nil)
+}
+
+func (k strictKnown) jsonDiffsTracked(r, l interface{}, exact, risk, shape string, learned bool, out *[]strictField, track *bodyEnvTracker) {
 	name := "body"
 	// refusal is, where keploy.yml's noise guards this field with patterns
 	// one side's value is outside of, why it is compared.
@@ -1852,6 +2275,14 @@ func (k strictKnown) jsonDiffs(r, l interface{}, exact, risk, shape string, lear
 	// Nor does any at a field a clock rule names (noiseBarred).
 	learned = !guarded && !k.noiseBarred(exact) && (learned || k.learnedAt(exact, name))
 	if jsonKind(r) != jsonKind(l) {
+		if !guarded && !k.noiseBarred(exact) && l == nil {
+			if rs, okR := r.(string); okR {
+				if keys, ok := envrewrite.MatchEmptied(k.envCtx, rs); ok {
+					track.addEmp(keys)
+					return
+				}
+			}
+		}
 		f := shaped(name, shape, models.DiffKindTypeChanged, jsonKind(r), jsonKind(l))
 		refusal.refuse(&f, shape)
 		if f.why == "" {
@@ -1882,13 +2313,21 @@ func (k strictKnown) jsonDiffs(r, l interface{}, exact, risk, shape string, lear
 			lc, inLive := lv[key]
 			switch {
 			case inRec && inLive:
-				k.jsonDiffs(rc, lc, exact+"."+key, childRisk, childShape, learned, out)
+				k.jsonDiffsTracked(rc, lc, exact+"."+key, childRisk, childShape, learned, out, track)
 			// A member only the live body has is excused by an entry that
 			// does not name id keys (CoversAdded): one that does speaks for
 			// the recorded members, and a new id is none of them.
 			case inRec && (k.n.body.Covers(childRisk, scalarText(rc), false) || isScalar(rc) && k.redacted(scalarText(rc)) && !k.guards(childRisk)),
 				!inRec && k.n.body.CoversAdded(childRisk):
 			case !inLive:
+				if !k.guards(childRisk) {
+					if rs, okR := rc.(string); okR {
+						if empKeys, ok := envrewrite.MatchEmptied(k.envCtx, rs); ok {
+							track.addEmp(empKeys)
+							continue
+						}
+					}
+				}
 				*out = append(*out, k.oneSided(childRisk, childShape, models.DiffKindMissingInLive, "live", rc))
 			default:
 				*out = append(*out, k.oneSided(childRisk, childShape, models.DiffKindMissingInMock, "recorded", lc))
@@ -1903,7 +2342,7 @@ func (k strictKnown) jsonDiffs(r, l interface{}, exact, risk, shape string, lear
 			return
 		}
 		for i := range rv {
-			k.jsonDiffs(rv[i], lv[i], exact+"["+strconv.Itoa(i)+"]", risk+"[]", shape+"[]", learned, out)
+			k.jsonDiffsTracked(rv[i], lv[i], exact+"["+strconv.Itoa(i)+"]", risk+"[]", shape+"[]", learned, out, track)
 		}
 	default:
 		if learned || sameScalar(r, l) {
@@ -1911,6 +2350,12 @@ func (k strictKnown) jsonDiffs(r, l interface{}, exact, risk, shape string, lear
 		}
 		rs, okR := r.(string)
 		ls, okL := l.(string)
+		if okR && okL && !guarded && !k.noiseBarred(exact) {
+			if subKeys, ok := envrewrite.MatchValue(k.envCtx, rs, ls); ok {
+				track.addSub(subKeys)
+				return
+			}
+		}
 		// A JWT whose claims hold times the learn step learned is held to
 		// that check (claimsHeld); keploy.yml's patterns and a clock rule
 		// decide a field they name alone.

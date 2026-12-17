@@ -384,14 +384,23 @@ type MockMismatchReport struct {
 	// (integrations.SetEndFiler). Such a call may have been made in a test
 	// or between two (UnmatchedCall.Held).
 	HeldPastWindow bool
-	// Background says, under either switch, the parser found the call the
-	// same request as one of the set's background recordings (the set's
-	// worker: or startup: mocks in mappings.yaml), apart from the places its
-	// matcher reads as noise or as a read of the application's clock: one
-	// more run of the application's own background work, a poll on a timer,
-	// that no recording was left to answer. Its miss is listed, and counts
-	// against no test (UnmatchedCall.Background).
+	// Background says, under either switch, the call is background work that
+	// counts against no test (UnmatchedCall.Background): either the parser
+	// found it the same request as one of the set's background recordings
+	// (mappings.yaml worker: or startup:, BackgroundRule == ""), or a
+	// declared keploy.yml mock.rules kind: background match spec classified
+	// it when no recording answered it (BackgroundRule names that rule ID).
 	Background bool
+	// BackgroundRule names the keploy.yml mock.rules (kind: background) rule
+	// ID that classified this miss when no background recording answered it;
+	// "" for a recording-matched background miss or a non-background miss.
+	BackgroundRule string
+	// MatchBody carries the live request's bounded canonical body (and $db for
+	// MongoDB) solely for in-process declared-background miss classification
+	// (SetBackgroundMissClassifier). Never serialized, never copied to
+	// UnmatchedCall, never part of CLI dedupe keys, and cleared by the proxy
+	// immediately after classification.
+	MatchBody string `json:"-" yaml:"-" bson:"-"`
 	// BackgroundBound, of a Background miss, names each place at which the
 	// call differs from its background recording only by a value the call's
 	// own test bound before it (BackgroundBinding). Empty when the call is
@@ -491,6 +500,12 @@ type MockMismatchReport struct {
 	// read found (integrations.CallRound.Test): "" for a pool view, and where
 	// the store did not name it. Never written to a report.
 	MarkedTest string `json:"-" yaml:"-"`
+	// MarkedBeforeFirstTest is, with Mark set, that the call's first read
+	// found a non-test view before the set's first test fired under exact
+	// serving (integrations.CallRound.BeforeFirstTest): once the first test's
+	// view is installed, later pool views between tests leave it false even
+	// before that test's GetMockErrors read runs. Never written to a report.
+	MarkedBeforeFirstTest bool `json:"-" yaml:"-"`
 	// Repeat says the call is identical to a recording an earlier test of
 	// the set made, which already answered that test's call at this replay
 	// (RepeatNote); nil otherwise. ClosestMock is then that recording, but
@@ -502,6 +517,23 @@ type MockMismatchReport struct {
 	// ClosestMock is the recording that answered, and the note names the
 	// earlier one, for information only.
 	Repeat *RepeatNote
+}
+
+// SetMatchBody sets the ephemeral canonical request body used solely for
+// in-process declared-background miss classification.
+func (r *MockMismatchReport) SetMatchBody(body string) {
+	if r != nil {
+		r.MatchBody = body
+	}
+}
+
+// GetMatchBody returns the ephemeral canonical request body attached for
+// in-process declared-background miss classification.
+func (r *MockMismatchReport) GetMatchBody() string {
+	if r == nil {
+		return ""
+	}
+	return r.MatchBody
 }
 
 // RoundMark is where a call was when its first read of the round was made

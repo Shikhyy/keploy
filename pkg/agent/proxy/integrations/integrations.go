@@ -290,6 +290,58 @@ type MockMemDb interface {
 	ClaimOnce(key string) bool
 }
 
+// StartupServeTracker is an optional MockMemDb capability implemented by the
+// agent's MockManager (and forwarded through every MockMemDb wrapper:
+// scopedMockDb, roundScope, and heldScope) so the HTTP/1 replay parser can
+// observe wire-level response write completion — after correlation rendering,
+// header rewriting, and Content-Encoding compression — to count startup HTTP/1
+// serves for the phase-end INFO summary, emit WARN on incomplete writes
+// (complete=false), and emit DEBUG ("startup mock served") on complete writes
+// when DEBUG logging is enabled.
+//
+// Only HTTP/1 (models.HTTP) uses StartupServeTracker. HTTP/2 and all other
+// non-HTTP/1 mock kinds are counted and (at DEBUG) logged at consume time by
+// MockManager as "startup mock matched" with recorded_body_bytes /
+// recorded_body_digest (not a wire-write integrity check).
+//
+// Every MockMemDb wrapper MUST forward StartupServeTracker and assert it at
+// compile time: because MockManager skips "startup mock matched" for
+// models.HTTP, a wrapper that drops StartupServeTracker makes HTTP/1 startup
+// serves silent and uncounted.
+type StartupServeTracker interface {
+	// ClaimStartupWireLog checks whether name is a startup serve in the current
+	// staging epoch (in the staged startup section or during the pre-first-test
+	// boot phase) that should report write completion to LogStartupWireServed.
+	// Every startup serve receives (phase, true) at both INFO and DEBUG levels
+	// so phase-end summary counts and incomplete-write WARN logs are identical
+	// regardless of log level; SHA-256 wire hashing is gated separately by
+	// StartupWireDigestOpt. Callers that receive shouldLog == true must call
+	// LogStartupWireServed once the response write finishes or fails.
+	ClaimStartupWireLog(name string) (phase string, shouldLog bool)
+	// LogStartupWireServed records the HTTP/1 startup serve for the phase-end
+	// INFO summary and emits "startup mock served" at DEBUG (complete=true) or
+	// WARN (complete=false) with the exact wire bytes written to the client
+	// connection, whether the write completed cleanly, and (when DEBUG hashing
+	// is active and writtenBytes >= 1 KiB) the wire SHA-256 digest. At DEBUG,
+	// the first complete=true write permanently seals name for the current
+	// staging epoch (suppressing duplicate DEBUG lines) and reports the total
+	// incomplete_attempts observed before sealing when > 0. Incomplete
+	// (complete=false) writes emit WARN up to the per-(epoch, name) cap with
+	// further_incomplete_suppressed=true on the cap line while continuing to
+	// count suppressed failures.
+	LogStartupWireServed(name, kind, phase string, writtenBytes int64, wireDigest string, complete bool)
+}
+
+// StartupWireDigestOpt is an optional extension to StartupServeTracker. When
+// implemented and returning false for name (e.g. when DEBUG logging is
+// disabled, or when name has already sealed its once-per-epoch DEBUG line),
+// the HTTP/1 wire tee skips SHA-256 hashing so INFO-level runs and repeat
+// serves pay zero digest cost while still counting wire bytes and reporting
+// completion.
+type StartupWireDigestOpt interface {
+	WantStartupWireDigest(name string) bool
+}
+
 // MockCursor is an optional MockMemDb capability that serves stateful
 // dependencies: repeated identical requests answered with successive recorded
 // responses in record order, then the last one again. MockCursorIndex returns
@@ -806,6 +858,9 @@ type CallRound struct {
 	// reads is how many reads of its misses window had begun when the read
 	// was made (AfterReads).
 	reads uint64
+	// beforeFirstTest is whether the read found a non-test view before the
+	// set's first test fired under exact serving (WithBeforeFirstTest).
+	beforeFirstTest bool
 	// scope is the number of the variable scope in force in the view the
 	// read was made in (InVariableScope), scoped whether the store keeps one.
 	scope  uint64
@@ -843,6 +898,19 @@ func (c CallRound) AfterReads(n uint64) CallRound {
 // Reads is how many reads of its misses window had begun when c's read was
 // made (AfterReads): 0 from a store that counts none.
 func (c CallRound) Reads() uint64 { return c.reads }
+
+// WithBeforeFirstTest records whether c's read found a non-test view before
+// the set's first test fired under exact serving. Once the first test's view
+// is installed, later pool views leave it false even before that test's
+// GetMockErrors read increments windowReads.
+func (c CallRound) WithBeforeFirstTest(before bool) CallRound {
+	c.beforeFirstTest = before
+	return c
+}
+
+// BeforeFirstTest reports whether c was marked before the set's first test
+// fired under exact serving (WithBeforeFirstTest).
+func (c CallRound) BeforeFirstTest() bool { return c.beforeFirstTest }
 
 // NewCallRound is a store's CallRound of staging epoch, held telling, by
 // name, the recordings its view held as its own (nil: none).
@@ -1099,6 +1167,7 @@ func StampMark(r *models.MockMismatchReport, call CallRound) {
 	}
 	r.MarkedTest = call.Test()
 	r.MarkReads = call.Reads()
+	r.MarkedBeforeFirstTest = call.BeforeFirstTest()
 }
 
 // MarkCallRound is mockDb's CallRound now (StagedFinder.MarkCallRound): the
@@ -1261,6 +1330,48 @@ type RecordedBeforeReader interface {
 // all; the learn step then learns nothing from the call, as it cannot tell.
 type StagedRecordingReader interface {
 	RangeStagedRecordings(kind models.Kind, keys []string, visit func(m *models.Mock) bool) error
+}
+
+// StagedStartupReader is an optional MockMemDb capability exposing the
+// per-test mocks a parser declared via models.StagingWithStartup (such as
+// broker server pushes recorded across a set, including inter-test gaps).
+//
+// Unlike GetStartupMocksByKind — which the first test window refiles to only
+// mocks recorded before firstWindowStart — GetStagedStartupMocksByKind retains
+// the set's declared StagingWithStartup mocks across per-test window refiles
+// for the lifetime of the staged set, so a parser session that opens lazily
+// after test 1 still sees every declared mock of its kind. ResetForReplaySession
+// clears the retained set, and every BaseTime staging replaces it (set
+// boundaries, fenced stagings, mid-set restages, RearmAppStart, and
+// SetScopeMocks(!open)). Retention applies to every kind that registers a
+// StagingWithStartup need (bounded to one staging's declared mocks), even if a
+// kind does not read this facet.
+//
+// What this facet does NOT do:
+//   - It ignores consumption: mocks already taken via DeleteStartupMock or
+//     DeleteFilteredMock are still returned.
+//   - Before test 1's refile, it overlaps GetStartupMocksByKind and returns the
+//     same *models.Mock pointers.
+//   - Under KEPLOY_PROVEN, heldScope.GetStagedStartupMocksByKind reads the live
+//     manager guarded by the held-call mark rather than an immutable exactView
+//     snapshot (v.shownOf), unlike sibling heldScope reads.
+//
+// Callers are responsible for delivery-once semantics and view ownership.
+// StagedStartupGeneration returns a monotonic counter covering the reader's
+// effective view: on MockManager it advances whenever the retained set is
+// replaced (any BaseTime staging) or cleared (ResetForReplaySession), staying
+// constant across per-test window refiles and SetScopeMocks(open); on
+// scopedMockDb it adds the worker view version so worker-scope and
+// mapped-universe changes advance it too; on heldScope it follows the same
+// sample-before-check sentinel contract as StagingGenerations (reporting a
+// non-keepable RestagedGeneration / ElsewhereGeneration once the staging moves
+// or the held view is gone). Callers tracking their own delivery state can
+// safely cache GetStagedStartupMocksByKind keyed on StagedStartupGeneration
+// alone (using KeptGeneration before caching). As with MockManager, consumption
+// via DeleteFilteredMock on a scoped view does not advance the generation.
+type StagedStartupReader interface {
+	GetStagedStartupMocksByKind(kind models.Kind) ([]*models.Mock, error)
+	StagedStartupGeneration() uint64
 }
 
 // BackgroundRecordingReader is an optional MockMemDb capability: the staged
@@ -1650,6 +1761,65 @@ func BackgroundCursorOf(db MockMemDb) (MockCursor, bool) {
 		return b.BackgroundCursor()
 	}
 	return nil, false
+}
+
+// StartupCutoffProvider exposes the staged test set's first-recorded-test
+// cutoff so matchers can distinguish pre-first-test startup recordings from
+// post-first-test session recordings when applying boot-epoch preference
+// across tiers and lifetimes.
+type StartupCutoffProvider interface {
+	StartupCutoff() time.Time
+}
+
+// StartupCutoffOf returns db's startup cutoff timestamp, unwrapping any
+// BaseMockDb wrapper, or the zero time when db does not expose one.
+func StartupCutoffOf(db MockMemDb) time.Time {
+	for db != nil {
+		if p, ok := db.(StartupCutoffProvider); ok {
+			return p.StartupCutoff()
+		}
+		if bp, ok := db.(interface{ BaseMockDb() MockMemDb }); ok {
+			next := bp.BaseMockDb()
+			if next == db {
+				break
+			}
+			db = next
+			continue
+		}
+		break
+	}
+	return time.Time{}
+}
+
+// StartupBootEpochProvider reports the highest positive recorded boot epoch
+// observed in the staged test set (monotonic within a set until the next set
+// boundary, plus the active off-heap window) whose earliest request timestamp
+// precedes cutoff (or across all timestamps when cutoff is zero), scoped to
+// kind and window keys when keys are provided. Giant-cohort streaming uses
+// this to keep the first-fit fast path whenever no eligible pre-cutoff
+// recording carries boot_epoch > 0.
+type StartupBootEpochProvider interface {
+	MaxStartupBootEpoch(cutoff time.Time, kind models.Kind, keys ...string) int
+}
+
+// MaxStartupBootEpochOf returns (maxEpoch, true) when db (or its unwrapped
+// BaseMockDb) implements StartupBootEpochProvider, or (0, false) otherwise.
+func MaxStartupBootEpochOf(db MockMemDb, cutoff time.Time, kind models.Kind, keys ...string) (int, bool) {
+	for db != nil {
+		if p, ok := db.(StartupBootEpochProvider); ok {
+			return p.MaxStartupBootEpoch(cutoff, kind, keys...), true
+		}
+		if bp, ok := db.(interface{ BaseMockDb() MockMemDb }); ok {
+			next := bp.BaseMockDb()
+			if next == db {
+				break
+			}
+			db = next
+			continue
+		}
+		break
+	}
+	return 0, false
 }
 
 // S12Background reports whether db serves its staged set by the background

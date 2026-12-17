@@ -1,9 +1,12 @@
 package agent
 
 import (
+	"errors"
 	"sync"
+	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
+	"go.keploy.io/server/v3/pkg/models"
 )
 
 // Pinnable is implemented by eBPF maps that support pinning to bpffs.
@@ -28,7 +31,28 @@ var SkipProxyListener bool
 // populated but before it is written to the eBPF map. Downstream
 // builds can use this to set the extensible Flags slot on AgentInfo,
 // which the BPF cgroup hooks consume to branch their behavior.
+//
+// Registered callbacks MUST be side-effect-free and idempotent: IsObserveOnly
+// probes the callback against a zero-valued AgentInfo multiple times during
+// agent startup and health checks (e.g. Hooks.Load, Proxy.StartProxy, and
+// Agent.BoundProxyPorts).
 var AgentInfoCustomizer func(info *structs.AgentInfo)
+
+// IsObserveOnly reports whether AgentInfoCustomizer sets structs.FlagObserveOnly.
+// In observe-only (proxyless) mode the agent observes traffic via a separate
+// transport without redirecting TCP, bind, or DNS traffic through the proxy:
+// BPF hooks honour FlagObserveOnly, DNS redirect cgroup hooks are not attached
+// (with AgentInfo.DNSPort forced to -1), and Proxy.StartProxy skips binding
+// local DNS listeners and logging DNS takeover.
+func IsObserveOnly() bool {
+	fn := AgentInfoCustomizer
+	if fn == nil {
+		return false
+	}
+	var probe structs.AgentInfo
+	fn(&probe)
+	return probe.Flags&structs.FlagObserveOnly != 0
+}
 
 // InterceptPostgresSSLRequest controls whether the proxy itself
 // responds to the Postgres SSLRequest preamble (by replying 'S' and
@@ -62,6 +86,83 @@ var ProxyHook AuxiliaryProxyHook
 
 func RegisterProxyHook(h AuxiliaryProxyHook) {
 	ProxyHook = h
+}
+
+// ErrMockRefused marks an error returned by a mock-admission callback
+// (RegisterMockAdmission) when the agent refuses to ingest a mock. StoreMocks
+// routes answer 422 Unprocessable Entity with {"mock", "code", "error"} when
+// an error wraps it.
+var ErrMockRefused = errors.New("mock refused")
+
+// MockAdmissionError is a structured refusal produced by a mock-admission
+// callback (RegisterMockAdmission) or wrapped around one by AdmitMock. It
+// unwraps to ErrMockRefused and carries the mock name, machine-readable refusal
+// code, and human-readable text for the 422 response body.
+type MockAdmissionError struct {
+	Mock string
+	Code string
+	Err  error
+}
+
+func (e *MockAdmissionError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	if e.Code != "" {
+		return e.Code
+	}
+	return ErrMockRefused.Error()
+}
+
+func (e *MockAdmissionError) Unwrap() []error {
+	if e.Err != nil {
+		return []error{ErrMockRefused, e.Err}
+	}
+	return []error{ErrMockRefused}
+}
+
+var mockAdmission atomic.Pointer[func(*models.Mock) error]
+
+// RegisterMockAdmission registers fn to validate every mock the agent ingests
+// through /storemocks and the batched /storemocks/batch routes. Passing nil
+// clears any previously registered callback.
+func RegisterMockAdmission(fn func(*models.Mock) error) {
+	if fn == nil {
+		mockAdmission.Store(nil)
+		return
+	}
+	mockAdmission.Store(&fn)
+}
+
+// AdmitMock runs the registered mock-admission callback (RegisterMockAdmission)
+// on m, if one is registered. Any non-nil error returned by the callback is
+// returned as a *MockAdmissionError (wrapping ErrMockRefused) with Mock filled
+// from m.Name when unset.
+func AdmitMock(m *models.Mock) error {
+	p := mockAdmission.Load()
+	if p == nil || *p == nil {
+		return nil
+	}
+	err := (*p)(m)
+	if err == nil {
+		return nil
+	}
+	mockName := ""
+	if m != nil {
+		mockName = m.Name
+	}
+	var adm *MockAdmissionError
+	if errors.As(err, &adm) && adm != nil {
+		out := *adm
+		if out.Mock == "" {
+			out.Mock = mockName
+		}
+		return &out
+	}
+	return &MockAdmissionError{
+		Mock: mockName,
+		Err:  err,
+	}
 }
 
 // ActiveIncomingProxy is set when the active incoming proxy implementation is registered.

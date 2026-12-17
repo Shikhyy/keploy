@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -198,6 +199,7 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 	defer decodes.giveBack()
 
 	var reqBody []byte
+	var reqBodyUndecoded bool
 	if req.Body != nil { // Read
 		var err error
 		reqBody, err = io.ReadAll(req.Body)
@@ -207,8 +209,9 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 			logger.Debug("failed to read the http request body", zap.Any("metadata", utils.GetReqMeta(ctx, req)), zap.Int64("of size", int64(len(reqBody))), zap.Error(err))
 		}
 
-		if req.Header.Get("Content-Encoding") != "" {
-			reqBody, err = pkg.DecompressReserving(logger, req.Header.Get("Content-Encoding"), reqBody, MaxTestCaseSize, decodes.reserve())
+		if enc := req.Header.Get("Content-Encoding"); enc != "" {
+			var undecoded bool
+			reqBody, undecoded, _, err = pkg.DecodeHTTPBodyReserving(logger, enc, reqBody, MaxTestCaseSize, decodes.reserve())
 			if err != nil {
 				if errors.Is(err, pkg.ErrDecodeRefused) {
 					// The caller's DecodeReserveFunc refused room for the
@@ -228,6 +231,7 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 				utils.LogError(logger, err, "failed to decode the http request body", zap.Any("metadata", utils.GetReqMeta(ctx, req)))
 				return
 			}
+			reqBodyUndecoded = undecoded
 		}
 	}
 
@@ -246,32 +250,29 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 	reqDecoded := len(reqBody)
 	var formData []models.FormData
 	sent := false // the test case was handed on t
-	if contentType := req.Header.Get("Content-Type"); strings.HasPrefix(contentType, "multipart/form-data") {
-		parts := strings.Split(contentType, ";")
-		if len(parts) > 1 {
-			req.Header.Set("Content-Type", strings.TrimSpace(parts[0]))
-		}
-		formData = ExtractFormData(logger, reqBody, contentType)
-		reqBody = []byte{}
-		// The files the parts were written to are the test case's: the
-		// stream it is sent on deletes them (routes/record.go). One left out
-		// below is sent nowhere, and nothing else knows of its files.
-		defer func() {
-			if !sent {
-				RemoveFormFiles(logger, formData)
+	if !reqBodyUndecoded {
+		if contentType := req.Header.Get("Content-Type"); strings.HasPrefix(contentType, "multipart/form-data") {
+			parts := strings.Split(contentType, ";")
+			if len(parts) > 1 {
+				req.Header.Set("Content-Type", strings.TrimSpace(parts[0]))
 			}
-		}()
-	} else if contentType := req.Header.Get("Content-Type"); contentType == "application/x-www-form-urlencoded" {
-		decodedBody, err := url.QueryUnescape(string(reqBody))
-		if err != nil {
-			utils.LogError(logger, err, "failed to decode the url-encoded request body")
-			return
+			formData = ExtractFormData(logger, reqBody, contentType)
+			reqBody = []byte{}
+			// The files the parts were written to are the test case's: the
+			// stream it is sent on deletes them (routes/record.go). One left out
+			// below is sent nowhere, and nothing else knows of its files.
+			defer func() {
+				if !sent {
+					RemoveFormFiles(logger, formData)
+				}
+			}()
 		}
-		reqBody = []byte(decodedBody)
 	}
 
-	if resp.Header.Get("Content-Encoding") != "" {
-		respBody, err = pkg.DecompressReserving(logger, resp.Header.Get("Content-Encoding"), respBody, MaxTestCaseSize, decodes.reserve())
+	var respBodyUndecoded bool
+	if enc := resp.Header.Get("Content-Encoding"); enc != "" {
+		var undecoded bool
+		respBody, undecoded, _, err = pkg.DecodeHTTPBodyReserving(logger, enc, respBody, MaxTestCaseSize, decodes.reserve())
 		if err != nil {
 			if errors.Is(err, pkg.ErrDecodeRefused) {
 				return // the caller that refused counts it, as above
@@ -287,6 +288,7 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 			utils.LogError(logger, err, "failed to decompress the response body")
 			return
 		}
+		respBodyUndecoded = undecoded
 	}
 
 	// Check if combined request and response size exceeds 5MB limit (after decompression)
@@ -333,6 +335,29 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		}
 	}
 
+	var reqBodyText string
+	var reqBodyRaw models.BinaryBytes
+	if reqBodyUndecoded {
+		reqBodyRaw = models.BinaryBytes(reqBody)
+	} else {
+		reqBodyText = string(reqBody)
+	}
+	var respBodyText string
+	var respBodyRaw models.BinaryBytes
+	if respBodyUndecoded {
+		if !respBodySkipped {
+			respBodyRaw = models.BinaryBytes(respBody)
+		}
+	} else {
+		respBodyText = string(respBody)
+	}
+
+	// Reconcile wall-clock steps backwards against Go's monotonic clock before
+	// constructing the test case or checking IsInvertedWindow: a complete
+	// exchange proven non-inverted by monotonic order must never be dropped for
+	// a wall-clock slew/step between two time.Now() reads.
+	resTimeTest = models.ReconcileMonotonicEnd(reqTimeTest, resTimeTest)
+
 	testCase := &models.TestCase{
 		Version:       models.GetVersion(),
 		Name:          pkg.ToYamlHTTPHeader(req.Header)["Keploy-Test-Name"],
@@ -341,24 +366,33 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		SourcePod:     SourcePodFromContext(ctx),
 		HasBinaryFile: hasBinaryFile,
 		HTTPReq: models.HTTPReq{
-			Method:     models.Method(req.Method),
-			ProtoMajor: req.ProtoMajor,
-			ProtoMinor: req.ProtoMinor,
-			URL:        fmt.Sprintf("http://%s%s", req.Host, req.URL.RequestURI()),
-			Form:       formData,
-			Header:     pkg.ToYamlHTTPHeader(req.Header),
-			Body:       string(reqBody),
-			URLParams:  pkg.URLParams(req),
-			Timestamp:  reqTimeTest,
+			Method:        models.Method(req.Method),
+			ProtoMajor:    req.ProtoMajor,
+			ProtoMinor:    req.ProtoMinor,
+			URL:           fmt.Sprintf("http://%s%s", req.Host, req.URL.RequestURI()),
+			Form:          formData,
+			Header:        pkg.ToYamlHTTPHeader(req.Header),
+			Body:          reqBodyText,
+			BodyRaw:       reqBodyRaw,
+			BodyUndecoded: reqBodyUndecoded,
+			URLParams:     pkg.URLParams(req),
+			Timestamp:     reqTimeTest,
 
 			// Replay sends this request again: keep what it takes to
 			// send a repeated header on its own lines.
 			HeaderLineLengths: pkg.ToYamlHTTPHeaderLineLengths(req.Header),
+
+			// Mark exact "application/x-www-form-urlencoded" recordings whose
+			// body is kept raw on the wire so PairCase can distinguish them
+			// from legacy pre-decoded recordings.
+			RawFormBody: !reqBodyUndecoded && req.Header.Get("Content-Type") == "application/x-www-form-urlencoded",
 		},
 		HTTPResp: models.HTTPResp{
 			StatusCode:    resp.StatusCode,
 			Header:        pkg.ToYamlHTTPHeader(resp.Header),
-			Body:          string(respBody),
+			Body:          respBodyText,
+			BodyRaw:       respBodyRaw,
+			BodyUndecoded: respBodyUndecoded,
 			BodySkipped:   respBodySkipped,
 			BodySize:      respBodySize,
 			Timestamp:     resTimeTest,
@@ -374,6 +408,36 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 	// are the capture's no longer, and their room goes back before the test
 	// case waits to be handed on.
 	decodes.giveBack()
+
+	// Fail closed when the captured response timestamp precedes the request
+	// timestamp: keeping a test case without guaranteed mocks breaks replay.
+	if models.IsInvertedWindow(reqTimeTest, resTimeTest) {
+		mgr := syncMock.FromContextOrGlobal(ctx)
+		syncMock.WindowFromContext(ctx).Close()
+		// Name the dropped request by its method and normalized path shape
+		// (never the client-supplied Keploy-Test-Name header) to avoid
+		// logging raw HTTP-sourced input (see the CodeQL note below).
+		invName := req.Method + " " + utils.URLPathShape(req.URL)
+		clock := WindowClockFromContext(ctx)
+		mgr.NoteInvertedTestCaseWithMeta(invName, reqTimeTest, resTimeTest, syncMock.InvertedMeta{
+			Protocol: "http",
+			Ingress:  "hooks.Capture",
+			Clock:    clock,
+		})
+		// Still sweep stale mocks and flush reusable session/connection mocks
+		// over an empty window so inverted bursts cannot grow m.buffer without
+		// bound.
+		mgr.SweepStaleMocks()
+		logger.Debug("Test case left out fail-closed: response timestamp precedes request timestamp",
+			zap.String("test", invName),
+			zap.String("method", req.Method),
+			zap.String("protocol", "http"),
+			zap.String("ingress", "hooks.Capture"),
+			zap.String("clock", clock),
+			zap.Time("req_ts", reqTimeTest),
+			zap.Time("resp_ts", resTimeTest))
+		return
+	}
 
 	if synchronous {
 		// The request's open window (the ingress opened it at the request's
@@ -436,20 +500,16 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 			return
 		}
 		sent = true
-		if !win.Keep() {
+		if !mgr.ResolveKeptIfOpen(win, reqTimeTest, resTimeTest, testName, mapping) {
 			// Given up while the test case waited for the queue: the manager
-			// warned of it as Keep found it so, and the test case is left out
-			// after all; the ingress ends the window.
+			// warned of it as ResolveKeptIfOpen found it so, and the test case
+			// is left out after all; the ingress ends the window.
 			mgr.RevokeTestCase(testName)
 			logger.Debug("Test case left out: its request's window was given up while its test case waited for the recording's queue",
 				zap.String("method", req.Method),
 				zap.Time("in_flight_since", reqTimeTest))
 			return
 		}
-		// Dumping the test case from the mock manager in synchronous mode:
-		// takes what was held for the request and ends its window before
-		// handing the mocks on. ResolveKept noted the test case's span.
-		mgr.ResolveKept(win, reqTimeTest, resTimeTest, testName, mapping)
 		return
 	}
 	if syncMock.WindowFromContext(ctx).LeftAtStop() {
@@ -470,6 +530,38 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 	// here, before the ingress ends it (syncMock.TestSpanAt).
 	syncMock.WindowFromContext(ctx).Tested(reqTimeTest, resTimeTest)
 }
+
+// GrpcFilterRequest is a gRPC call as the ingress filters read an HTTP
+// request (IsFiltered): it is one, a POST over HTTP/2 to the method's path,
+// with its metadata as headers (User-Agent among them, which the built-in
+// probe exclusions match) and :authority as its Host.
+func GrpcFilterRequest(req *models.GrpcReq) *http.Request {
+	h := http.Header{}
+	for k, v := range req.Headers.OrdinaryHeaders {
+		h.Set(k, v)
+	}
+	authority := req.Headers.PseudoHeaders[":authority"]
+	if authority != "" {
+		h.Set("Host", authority)
+	}
+	return &http.Request{
+		Method: http.MethodPost,
+		URL:    &url.URL{Path: req.Headers.PseudoHeaders[":path"]},
+		Header: h,
+		Host:   authority,
+	}
+}
+
+// IsGrpcFiltered reports whether the recording's ingress filters leave a gRPC
+// call out, as IsFiltered does an HTTP request: a call they exclude is no test
+// case, and is not counted by the static deduper either.
+func IsGrpcFiltered(logger *zap.Logger, req *models.GrpcReq, opts models.IncomingOptions) bool {
+	if req == nil {
+		return false
+	}
+	return IsFiltered(logger, GrpcFilterRequest(req), opts)
+}
+
 func IsFiltered(logger *zap.Logger, req *http.Request, opts models.IncomingOptions) bool {
 	filtered, _ := evalFilters(logger, req, opts)
 	return filtered
@@ -736,6 +828,9 @@ func InlineFormFiles(logger *zap.Logger, tc *models.TestCase) {
 // returned, on every path:
 //   - a call a pause of the memory guard costs (SkipGRPCUnderPressure) is left
 //     out and counted before any of the rest;
+//   - a call the recording's ingress filters exclude (IsGrpcFiltered: a
+//     health probe, a user's exclude rule) is left out before the static
+//     deduper sees it, as an HTTP request is;
 //   - GRPCCaptureHook is invoked before any resolve. With --sync every call,
 //     duplicate or not, takes a name of the manager's (test-N): concurrent
 //     duplicates would otherwise share one in the manager's window map;
@@ -751,7 +846,7 @@ func InlineFormFiles(logger *zap.Logger, tc *models.TestCase) {
 //     takes what was held and ends the window;
 //   - without --sync a call in flight across its recording's stop is left
 //     out, and a test case handed on notes its span (Window.Tested).
-func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, http2Stream *pkg.HTTP2Stream, appPort uint16, synchronous bool, mapping bool) {
+func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, http2Stream *pkg.HTTP2Stream, appPort uint16, synchronous bool, mapping bool, opts models.IncomingOptions) {
 	if http2Stream == nil {
 		logger.Error("Stream is nil")
 		return
@@ -766,7 +861,83 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		return
 	}
 
+	if IsGrpcFiltered(logger, http2Stream.GRPCReq, opts) {
+		logger.Debug("The gRPC call is a filtered request")
+		return
+	}
+
 	reqTime, resTime := http2Stream.GRPCReq.Timestamp, http2Stream.GRPCResp.Timestamp
+	// Reconcile wall-clock steps backwards against Go's monotonic clock before
+	// checking IsInvertedWindow so a complete monotonically-ordered gRPC call
+	// is never dropped for a wall-clock slew/step.
+	resTime = models.ReconcileMonotonicEnd(reqTime, resTime)
+	// The call's manager: the one its context carries, as Capture's, so an
+	// HTTP request's and a gRPC call's names never share one, and the call's
+	// mocks resolve on the manager its window is on.
+	mgr := syncMock.FromContextOrGlobal(ctx)
+	win := syncMock.WindowFromContext(ctx)
+
+	// Fail closed BEFORE GRPCCaptureHook (static dedup) and NextTestID so an
+	// inverted first call never marks a schema as seen or burns a test ID.
+	if models.IsInvertedWindow(reqTime, resTime) {
+		win.Close()
+		u := &url.URL{Path: http2Stream.GRPCReq.Headers.PseudoHeaders[":path"]}
+		invName := utils.URLPathShape(u)
+		if invName == "" {
+			invName = "grpc"
+		}
+		clock := WindowClockFromContext(ctx)
+		mgr.NoteInvertedTestCaseWithMeta(invName, reqTime, resTime, syncMock.InvertedMeta{
+			Protocol: "grpc",
+			Ingress:  "hooks.CaptureGRPC",
+			Clock:    clock,
+		})
+		mgr.SweepStaleMocks()
+		logger.Debug("gRPC test case left out fail-closed: response timestamp precedes request timestamp",
+			zap.String("test", invName),
+			zap.String("protocol", "grpc"),
+			zap.String("ingress", "hooks.CaptureGRPC"),
+			zap.String("clock", clock),
+			zap.Time("req_ts", reqTime),
+			zap.Time("resp_ts", resTime))
+		return
+	}
+
+	// Before the static deduper, as an HTTP exchange over the limit is left
+	// out before it: shown to it, a call that is never recorded made every
+	// later call of its shape a duplicate.
+	// Reuse the same 5 MB cap as HTTP. DecodedData is the protoscope text
+	// representation of the binary payload — large protobuf messages can
+	// easily exceed this threshold.
+	// Every message and header block of each side counts, a stream's as a unary
+	// call's: counting Body alone let repeated headers or multi-message streams
+	// through at any size.
+	totalSize := grpcHeadersSize(http2Stream.GRPCReq.Headers) +
+		grpcHeadersSize(http2Stream.GRPCResp.Headers)
+	// A Trailers-Only response copies its single header block into both
+	// GRPCResp.Headers and GRPCResp.Trailers; count that block once.
+	if !grpcRespIsTrailersOnly(*http2Stream.GRPCResp) {
+		totalSize += grpcHeadersSize(http2Stream.GRPCResp.Trailers)
+	}
+	for _, m := range http2Stream.GRPCReq.AllMessages() {
+		totalSize += len(m.DecodedData)
+	}
+	for _, m := range http2Stream.GRPCResp.AllMessages() {
+		totalSize += len(m.DecodedData)
+	}
+	if totalSize > MaxTestCaseSize {
+		// The method by its path's shape and per-session tag, as an HTTP call
+		// over the limit is named by its request's: the path is the app's.
+		u := &url.URL{Path: http2Stream.GRPCReq.Headers.PseudoHeaders[":path"]}
+		logger.Error("gRPC test case data exceeds 5MB limit, skipping capture",
+			zap.Int("totalSize", totalSize),
+			zap.String("path", utils.URLPathShape(u)),
+			utils.PathTagField(models.URLPathTag(ctx, http.MethodPost, u)))
+		// Counted and told as an HTTP call over the limit is (Capture).
+		NoteGRPCOverSizeLimit(ctx, logger, u.Path, TestCaseLimit)
+		return
+	}
+
 	// Read whatever its case: a real call sends it lowercase, as HTTP/2 does
 	// every header name (GrpcHeaders.Ordinary).
 	testName := http2Stream.GRPCReq.Headers.Ordinary("Keploy-Test-Name")
@@ -776,11 +947,6 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		isDuplicate, schemaKey = GRPCCaptureHook(http2Stream.GRPCReq, http2Stream.GRPCResp)
 	}
 
-	// The call's manager: the one its context carries, as Capture's, so an
-	// HTTP request's and a gRPC call's names never share one, and the call's
-	// mocks resolve on the manager its window is on.
-	mgr := syncMock.FromContextOrGlobal(ctx)
-	win := syncMock.WindowFromContext(ctx)
 	if synchronous {
 		// The name its mocks are mapped to and its test case's (below), as an
 		// HTTP request's is (Capture): the recording joins a mapping to its
@@ -792,23 +958,6 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		if synchronous {
 			mgr.ResolveRange(reqTime, resTime, testName, false, mapping)
 		}
-		return
-	}
-
-	// Reuse the same 5 MB cap as HTTP. DecodedData is the protoscope text
-	// representation of the binary payload — large protobuf messages can
-	// easily exceed this threshold.
-	totalSize := len(http2Stream.GRPCReq.Body.DecodedData) + len(http2Stream.GRPCResp.Body.DecodedData)
-	if totalSize > MaxTestCaseSize {
-		// The method by its path's shape and per-session tag, as an HTTP call
-		// over the limit is named by its request's: the path is the app's.
-		u := &url.URL{Path: http2Stream.GRPCReq.Headers.PseudoHeaders[":path"]}
-		logger.Error("gRPC test case data exceeds 5MB limit, skipping capture",
-			zap.Int("totalSize", totalSize),
-			zap.String("path", utils.URLPathShape(u)),
-			utils.PathTagField(models.URLPathTag(ctx, http.MethodPost, u)))
-		// Counted and told as an HTTP call over the limit is (Capture).
-		NoteGRPCOverSizeLimit(ctx, logger, u.Path, TestCaseLimit)
 		return
 	}
 
@@ -824,6 +973,7 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		Noise:     map[string][]string{},
 		AppPort:   appPort,
 	}
+	testCase.GrpcResp.Timestamp = resTime
 	// The clock its window start is on (proven switch).
 	StampOrigin(ctx, testCase)
 
@@ -838,13 +988,12 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		if !HandOn(ctx, t, testCase) {
 			return
 		}
-		if !win.Keep() {
+		if !mgr.ResolveKeptIfOpen(win, reqTime, resTime, testName, mapping) {
 			mgr.RevokeTestCase(testName)
 			logger.Debug("gRPC test case left out: its call's window was given up while its test case waited for the recording's queue",
 				zap.Time("in_flight_since", reqTime))
 			return
 		}
-		mgr.ResolveKept(win, reqTime, resTime, testName, mapping)
 		return
 	}
 	if win.LeftAtStop() {
@@ -856,4 +1005,21 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		return
 	}
 	win.Tested(reqTime, resTime)
+}
+
+func grpcHeadersSize(h models.GrpcHeaders) int {
+	n := 0
+	for k, v := range h.PseudoHeaders {
+		n += len(k) + len(v)
+	}
+	for k, v := range h.OrdinaryHeaders {
+		n += len(k) + len(v)
+	}
+	return n
+}
+
+func grpcRespIsTrailersOnly(resp models.GrpcResp) bool {
+	return resp.Trailers.PseudoHeaders[":status"] != "" &&
+		maps.Equal(resp.Headers.PseudoHeaders, resp.Trailers.PseudoHeaders) &&
+		maps.Equal(resp.Headers.OrdinaryHeaders, resp.Trailers.OrdinaryHeaders)
 }

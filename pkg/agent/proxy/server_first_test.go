@@ -18,7 +18,6 @@ import (
 	"go.keploy.io/server/v3/internal/testnet"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -59,6 +58,7 @@ func smtpServer(served chan<- string) func(c net.Conn) {
 // the probe reads a greeting with.
 func recordingProxy(t *testing.T, addr string, logger *zap.Logger) *Proxy {
 	t.Helper()
+	isolateGlobalSyncMock(t)
 	cfg := config.New()
 	cfg.Agent.Mode = models.MODE_RECORD
 	p := New(logger, fakeDestInfo{dest: ipv4Dest(t, addr)}, cfg)
@@ -68,7 +68,6 @@ func recordingProxy(t *testing.T, addr string, logger *zap.Logger) *Proxy {
 	if err := p.Record(context.Background(), make(chan *models.Mock, 16), models.OutgoingOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	return p
 }
 
@@ -757,11 +756,15 @@ func TestAMarkedDestinationKeepsItsMarkWithoutEvidence(t *testing.T) {
 			}
 			mustBeMarked("the first call")
 
-			// The application connects and closes.
+			// The application connects and closes before speaking. Close app
+			// before launching handleConnection so its FIN is already on src
+			// and the proxy cannot race to write the server's 220 greeting
+			// into app's unread receive buffer (which would turn app.Close
+			// into a TCP RST).
 			app, src := acceptedConn(t)
 			done := make(chan error, 1)
-			go func() { done <- p.handleConnection(context.Background(), src) }()
 			_ = app.Close()
+			go func() { done <- p.handleConnection(context.Background(), src) }()
 			awaitEvent(t, done, "the handling of a connection closed at once")
 			mustBeMarked("a connection the application closed at once")
 
@@ -780,7 +783,11 @@ func TestAMarkedDestinationKeepsItsMarkWithoutEvidence(t *testing.T) {
 			mustBeMarked("a 421")
 			busy.Store(false)
 
-			// An eager client, speaking before the greeting.
+			// An eager client, speaking before the greeting. Read both the
+			// server's 220 greeting and its 250 answer to EHLO before closing
+			// app: closing with unread bytes in the receive buffer triggers a
+			// TCP RST instead of a FIN, leaving the passthrough relay waiting
+			// on its idle drain window for the silent server side.
 			app, src = acceptedConn(t)
 			if _, err := io.WriteString(app, "EHLO eager\r\n"); err != nil {
 				t.Fatal(err)
@@ -788,7 +795,12 @@ func TestAMarkedDestinationKeepsItsMarkWithoutEvidence(t *testing.T) {
 			go func() { done <- p.handleConnection(context.Background(), src) }()
 			_ = app.SetDeadline(time.Now().Add(10 * time.Second))
 			r := bufio.NewReader(app)
-			_, _ = r.ReadString('\n')
+			if greeting, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(greeting, "220 ") {
+				t.Fatalf("the eager client got %q, %v; want the server's greeting", greeting, err)
+			}
+			if answer, err := r.ReadString('\n'); err != nil || answer != "250 ok EHLO eager\r\n" {
+				t.Fatalf("the eager client got %q, %v; want the server's answer to EHLO eager", answer, err)
+			}
 			_ = app.Close()
 			awaitEvent(t, done, "the handling of an eager client")
 			if got := awaitEvent(t, served, "the eager EHLO reaching the destination"); got != "EHLO eager" {

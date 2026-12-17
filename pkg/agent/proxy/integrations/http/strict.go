@@ -16,6 +16,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -271,6 +272,7 @@ func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool [
 // has answered); retry is true when another connection took the recording
 // first.
 func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
+	fits = preferLatestStartupBoot(fits, own, integrations.StartupCutoffOf(mockDb))
 	// A stateful walk is fixed by every recording the store stages that is
 	// this very call, those spent included (servedWalk).
 	member := func(m *models.Mock) bool {
@@ -286,6 +288,18 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 	}
 	if !claimed {
 		return nil, nil, true, nil
+	}
+	if n.absent != nil {
+		if absentOK := n.absent.AbsentOK(picked); absentOK != nil {
+			if keys := excusedAbsentHeadersForStrict(picked, input.header, n.header, n.headerPats, absentOK); len(keys) > 0 {
+				n.absent.RecordServedAbsentExcused(picked, keys)
+			}
+		}
+	}
+	if n.absentNames != nil {
+		if exc := excusedAbsentHeaderNamesForStrict(ctx, picked, input.header, liveHost(input), n.header, n.headerPats, n.absentVerdictFor(picked), n.absentNameOK(), n.effectiveAbsentBucket(ctx)); len(exc) > 0 {
+			n.absentNames.RecordExcusedAbsentHeaderNames(picked, exc)
+		}
 	}
 	if commit != nil {
 		commit()
@@ -319,13 +333,18 @@ func (c nearest) closerThan(o nearest) bool {
 // and a difference panics.
 func strictFits(ctx context.Context, input *req, live destination, pool []*models.Mock, n strictNoise, verify bool) ([]*models.Mock, error) {
 	sieve := newStrictSieve(input, n)
+	hasEnvRewrites := envrewrite.Active(ctx)
 	strictVisits.Add(int64(len(pool)))
 	var fits []*models.Mock
 	for _, m := range pool {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if sieve.mayBe(m) && len(strictDiff(ctx, input, live, m, n)) == 0 {
+		candidate := sieve.mayBe(m)
+		if !candidate && hasEnvRewrites && m != nil && m.Spec.HTTPReq != nil {
+			candidate = string(m.Spec.HTTPReq.Method) == sieve.method
+		}
+		if candidate && len(strictDiff(ctx, input, live, m, n)) == 0 {
 			fits = append(fits, m)
 		}
 	}
@@ -504,7 +523,7 @@ func strictClosest(ctx context.Context, input *req, live destination, pool []*mo
 			if near.mock != nil && limit == 1 {
 				break
 			}
-			diffs, closer := strictDiffOffRoute(input, live, livePath, liveQuery, m, n, limit)
+			diffs, closer := strictDiffOffRoute(ctx, input, live, livePath, liveQuery, m, n, limit)
 			if !closer || len(diffs) == 0 {
 				continue
 			}
@@ -750,12 +769,27 @@ func allOf(group []*models.Mock, is func(*models.Mock) bool) bool {
 // true). Under today's rules, and with no owner known, group and cs are as
 // given, and every recording is of the band.
 func statefulBand(first *models.Mock, group []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, cs integrations.MockCursor) ([]*models.Mock, integrations.MockCursor, bool, func(*models.Mock) bool) {
+	epochOK := startupBootEpochFilter(first, group, own, integrations.StartupCutoffOf(mockDb))
 	bg, s12 := integrations.BackgroundCursorOf(mockDb)
 	if !s12 || own == nil {
-		return group, cs, false, func(*models.Mock) bool { return true }
+		ofBand := func(m *models.Mock) bool {
+			return (own != nil && own(m)) || epochOK(m)
+		}
+		band := make([]*models.Mock, 0, len(group))
+		for _, m := range group {
+			if ofBand(m) {
+				band = append(band, m)
+			}
+		}
+		return band, cs, false, ofBand
 	}
 	firstOwn := own(first)
-	ofBand := func(m *models.Mock) bool { return own(m) == firstOwn }
+	ofBand := func(m *models.Mock) bool {
+		if firstOwn {
+			return own(m)
+		}
+		return !own(m) && epochOK(m)
+	}
 	band := make([]*models.Mock, 0, len(group))
 	for _, m := range group {
 		if ofBand(m) {

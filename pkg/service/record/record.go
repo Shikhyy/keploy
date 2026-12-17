@@ -863,6 +863,11 @@ type Recorder struct {
 	// (utils.DrainErrGroupProgress).
 	frameProgress atomic.Uint64
 
+	// malformedMockCount counts malformed mocks refused during recording
+	// (models.ErrMockMalformed / nil mock frame) so callers and tests can read
+	// the exact refusal count alongside the structured capture-warning logs.
+	malformedMockCount atomic.Int64
+
 	// frameQuiet is how long a frame stream must go without delivering
 	// anything captured before the stop for its drain to ask the agent what
 	// it still holds (forwardUntilDrained); zero means mappingIdleGrace. A
@@ -1310,6 +1315,15 @@ func (r *Recorder) frameQuietGrace() time.Duration {
 	return mappingIdleGrace
 }
 
+// MalformedMockCount returns the number of malformed mocks refused by this
+// recorder under models.CaptureWarningMalformedMock. Nil-safe.
+func (r *Recorder) MalformedMockCount() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.malformedMockCount.Load()
+}
+
 // RegisterCleanup appends a shutdown callback that Recorder.Start's
 // defer will drain in LIFO order. Thread-safe. Callbacks should be
 // idempotent — Recorder may be restarted in some flows.
@@ -1329,20 +1343,61 @@ type testCaseDeleter interface {
 	DeleteTests(ctx context.Context, testSetID string, testCaseIDs []string) error
 }
 
+// partialDeleteReporter is implemented by errors from a batch DeleteTests
+// call that kept deleting past a failure and reports the exact test case IDs
+// that were removed (or were already absent), so callers can update counts
+// without retrying every name one by one.
+type partialDeleteReporter interface {
+	DeletedTestCases() []string
+}
+
 // deleteRevoked deletes the revoked test cases names from the test set
 // setID in td, and returns those it deleted. It asks for them all in one
 // call, as a shared loss can revoke thousands and a store may make each call
-// a round trip; when that call fails, it deletes them one by one, so one
-// that cannot be deleted leaves the others deleted. A store's batch may stop
-// part way, so a name it reports gone (fs.ErrNotExist) on the retry counts
-// as deleted: it is not in the set. One that fails is left in the set, said
-// at WARN, and not returned.
+// a round trip. If that call fails with an error implementing
+// partialDeleteReporter, its reported deleted set is used directly and each
+// remaining name is warned once. Otherwise it falls back to deleting them one
+// by one, so one that cannot be deleted leaves the others deleted: a name a
+// store reports gone (fs.ErrNotExist) on the retry counts as deleted, while
+// one that fails is left in the set, said at WARN, and not returned.
 func deleteRevoked(ctx context.Context, logger *zap.Logger, td testCaseDeleter, setID string, names []string) map[string]struct{} {
 	deleted := make(map[string]struct{}, len(names))
 	err := td.DeleteTests(ctx, setID, names)
 	if err == nil {
 		for _, n := range names {
 			deleted[n] = struct{}{}
+		}
+		return deleted
+	}
+	var partial partialDeleteReporter
+	if errors.As(err, &partial) {
+		requested := make(map[string]struct{}, len(names))
+		for _, n := range names {
+			requested[n] = struct{}{}
+		}
+		for _, n := range partial.DeletedTestCases() {
+			if _, ok := requested[n]; ok {
+				deleted[n] = struct{}{}
+			}
+		}
+		// err joins every failure of the batch, so it is said once: carried
+		// on each name's WARN it would repeat every other name's failure, and
+		// a shared loss that revokes thousands would log their square.
+		warned := make(map[string]struct{}, len(names))
+		for _, n := range names {
+			if _, ok := deleted[n]; ok {
+				continue
+			}
+			if _, dup := warned[n]; dup {
+				continue
+			}
+			warned[n] = struct{}{}
+			logger.Warn("deferred-orphan revoke: failed to delete a capacity-orphaned test case; leaving it in the set",
+				zap.String("testSetID", setID), zap.String("testCase", n))
+		}
+		if len(warned) > 0 {
+			logger.Warn("deferred-orphan revoke: some capacity-orphaned test cases could not be deleted",
+				zap.String("testSetID", setID), zap.Int("count", len(warned)), zap.Error(err))
 		}
 		return deleted
 	}
@@ -1986,6 +2041,8 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 	// the consumer below), and a skipped mock must never be silent — these feed
 	// the teardown log and the RecordedTestSuite telemetry.
 	var droppedMockCount = 0
+	var malformedMockCount = 0
+	var malformedMockKinds = make(map[string]int)
 	// shortPoolByTest maps a test name to how many of its mocks never
 	// correlated, i.e. tests persisted with an INCOMPLETE mock set (see the
 	// fateUnknown branch in addSettled). Unlike a dropped mock this does not
@@ -2338,6 +2395,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 		agentLost := r.captureLost.Load()
 		storeWrote := true // false once the mock store said it could not write every mock
 		if recordDrainedCleanly {
+			roll.finalize(persistCtx)
 			if err := r.closeMockStore(r.mockDB, drainProgressEvery); err != nil {
 				r.mocksNotWritten(err)
 				storeWrote = false
@@ -2531,6 +2589,11 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 			for k, v := range droppedMockKinds {
 				droppedKindSnapshot[k] = v
 			}
+			malformedSnapshot := malformedMockCount
+			malformedKindSnapshot := make(map[string]int, len(malformedMockKinds))
+			for k, v := range malformedMockKinds {
+				malformedKindSnapshot[k] = v
+			}
 			mockCountMapMu.Unlock()
 			// Say it on the way out too, so an operator sees the holes even with
 			// telemetry disabled.
@@ -2552,9 +2615,17 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 			if droppedSnapshot > 0 {
 				r.logger.Warn("recording finished with mocks dropped; the tests that owned them were revoked rather than recorded with a short mock pool",
 					zap.Int("mocksDropped", droppedSnapshot),
+					zap.Int("ofWhichMalformed", malformedSnapshot),
 					zap.Any("byKind", droppedKindSnapshot),
 					zap.String("testSetID", newTestSetID),
 					zap.String("next_step", "check byKind: an unencodable payload is a parser/encoder bug worth reporting; drops during shutdown are usually I/O and re-recording recovers them"))
+			}
+			if malformedSnapshot > 0 {
+				r.logger.Warn("recording refused malformed mocks; the tests that owned them were revoked",
+					zap.String("warningCode", models.CaptureWarningMalformedMock),
+					zap.Int("count", malformedSnapshot),
+					zap.Any("byKind", malformedKindSnapshot),
+					zap.String("testSetID", newTestSetID))
 			}
 			if refusedSnapshot > 0 {
 				r.logger.Warn("recording finished without the test cases the store refused: their bodies cannot be stored in this format, and each is said above",
@@ -2571,6 +2642,10 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 			if droppedSnapshot > 0 {
 				suiteMeta["mocks-dropped"] = droppedSnapshot
 				suiteMeta["mocks-dropped-by-kind"] = droppedKindSnapshot
+			}
+			if malformedSnapshot > 0 {
+				suiteMeta["capture-warning-"+models.CaptureWarningMalformedMock] = malformedSnapshot
+				suiteMeta["capture-warning-"+models.CaptureWarningMalformedMock+"-by-kind"] = malformedKindSnapshot
 			}
 			// Gated separately from the drops. The motivating case for these two
 			// is a mock the agent names in a mapping but never sends, with a
@@ -3076,7 +3151,7 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 		for testCase := range frames.Incoming {
 			r.frameProgress.Add(1)
 			// The set the test goes to, by its request's time (setRoll).
-			set := roll.test(testCase)
+			set := roll.test(persistCtx, testCase)
 			capture := live.arrive(testCase)
 			if capture == nil {
 				// One of its mocks is already known lost: saved, it would
@@ -3257,12 +3332,37 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 					// consequences are identical — the owning test would otherwise be
 					// persisted with a short pool, invisible to both the teardown
 					// Warn and the telemetry. Nothing is being made non-fatal: teardown is already
-					// under way.
+					// under way. Still classify ErrMockMalformed so late-arriving
+					// malformed frames are counted in MalformedMockCount, summary,
+					// and telemetry.
+					malformed := errors.Is(err, models.ErrMockMalformed)
 					mockCountMapMu.Lock()
 					droppedMockCount++
 					droppedMockKinds[mock.GetKind()]++
+					var malformedCount int
+					if malformed {
+						malformedMockCount++
+						malformedMockKinds[mock.GetKind()]++
+						malformedCount = malformedMockCount
+					}
 					mockCountMapMu.Unlock()
-					dropMock(tempID, mock.Spec.ReqTimestampMock)
+					if malformed {
+						r.malformedMockCount.Add(1)
+					}
+					tracked := dropMock(tempID, mock.Spec.ReqTimestampMock)
+					if malformed {
+						if malformedCount == 1 || malformedCount%100 == 0 {
+							r.logger.Warn("refusing malformed mock during shutdown; the test that owns it is revoked",
+								zap.String("warningCode", models.CaptureWarningMalformedMock),
+								zap.Int("count", malformedCount),
+								zap.String("mockName", mock.Name),
+								zap.String("mockKind", mock.GetKind()),
+								zap.String("testSetID", set.id),
+								zap.Bool("ownerRevocable", tracked),
+								zap.Error(err))
+						}
+						return
+					}
 					utils.LogError(r.logger, err, "failed to record mock during shutdown",
 						zap.String("mockName", mock.Name),
 						zap.String("mockKind", mock.GetKind()),
@@ -3277,14 +3377,37 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 					// recorded so far: one gzip response body ended a 46-hour
 					// production recording exactly this way. Drop the one mock
 					// and keep recording.
+					malformed := errors.Is(err, models.ErrMockMalformed)
 					mockCountMapMu.Lock()
 					droppedMockCount++
 					droppedMockKinds[mock.GetKind()]++
 					dropped := droppedMockCount
+					var malformedCount int
+					if malformed {
+						malformedMockCount++
+						malformedMockKinds[mock.GetKind()]++
+						malformedCount = malformedMockCount
+					}
 					mockCountMapMu.Unlock()
+					if malformed {
+						r.malformedMockCount.Add(1)
+					}
 					// Tell the mapping consumer so it revokes the owning test
 					// instead of recording it short.
 					tracked := dropMock(tempID, mock.Spec.ReqTimestampMock)
+					if malformed {
+						if malformedCount == 1 || malformedCount%100 == 0 {
+							r.logger.Warn("refusing malformed mock and continuing to record; the test that owns it is revoked",
+								zap.String("warningCode", models.CaptureWarningMalformedMock),
+								zap.Int("count", malformedCount),
+								zap.String("mockName", mock.Name),
+								zap.String("mockKind", mock.GetKind()),
+								zap.String("testSetID", set.id),
+								zap.Bool("ownerRevocable", tracked),
+								zap.Error(err))
+						}
+						return
+					}
 					// Loud on the first, then sampled: a recording that quietly
 					// grows holes is worse than one that dies, so this must stay
 					// visible without drowning the log on a systematic failure.
@@ -3387,6 +3510,24 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 				break
 			}
 			r.frameProgress.Add(1)
+			if mock == nil {
+				mockCountMapMu.Lock()
+				droppedMockCount++
+				droppedMockKinds["<nil>"]++
+				malformedMockCount++
+				malformedMockKinds["<nil>"]++
+				malformedCount := malformedMockCount
+				mockCountMapMu.Unlock()
+				r.malformedMockCount.Add(1)
+				if malformedCount == 1 || malformedCount%100 == 0 {
+					r.logger.Warn("refusing nil mock frame and continuing to record",
+						zap.String("warningCode", models.CaptureWarningMalformedMock),
+						zap.Int("count", malformedCount),
+						zap.String("mockKind", "<nil>"),
+						zap.String("testSetID", newTestSetID))
+				}
+				continue
+			}
 			// Deferred-orphan revoke: a reserved-Kind control frame, NOT a mock.
 			// Divert it into the revoke set (applied at finalize) BEFORE any
 			// domain-extraction / hook / InsertMock / correlation work — it
@@ -3642,9 +3783,17 @@ func (r *Recorder) GetTestAndMockChans(ctx context.Context) (FrameChan, error) {
 	var postStopTests, recordedTests sync.Map
 	var framesLeft atomic.Int32
 	framesLeft.Store(2)
+	var endsLeft atomic.Int32
+	endsLeft.Store(1)
+	endStreamDone := func() {
+		if endsLeft.Add(-1) == 0 {
+			ends.forget(r.instrumentation)
+		}
+	}
 	frameDrained := func() {
 		if framesLeft.Add(-1) == 0 {
 			close(framesDrained)
+			endStreamDone()
 		}
 	}
 
@@ -3860,10 +4009,19 @@ func (r *Recorder) GetTestAndMockChans(ctx context.Context) (FrameChan, error) {
 		defer frameDrained()
 		defer cancel()
 		opts := drainOpts[*models.Mock]{
-			capturedAt: func(m *models.Mock) time.Time { return m.Spec.ReqTimestampMock },
+			capturedAt: func(m *models.Mock) time.Time {
+				if m == nil {
+					return time.Time{}
+				}
+				return m.Spec.ReqTimestampMock
+			},
 			dropped: func(m *models.Mock) {
+				name := "<nil>"
+				if m != nil {
+					name = m.Name
+				}
 				r.logger.Warn("dropped a mock: recording stopped before any consumer started, so there is nothing left to persist it",
-					zap.String("mockName", m.Name),
+					zap.String("mockName", name),
 					zap.String("next_step", "this mock was captured but not written; re-record the test set if you need it"))
 			},
 			closeStream: cancel,
@@ -3898,8 +4056,10 @@ func (r *Recorder) GetTestAndMockChans(ctx context.Context) (FrameChan, error) {
 	})
 
 	// MAPPINGS
+	endsLeft.Add(1)
 	g.Go(func() error {
 		defer close(mappingChan)
+		defer endStreamDone()
 
 		// A mapping is the LAST artifact a recorded test produces: it is derived,
 		// and the agent can only emit it once that test's mock range has resolved.

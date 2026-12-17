@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"sync"
@@ -26,14 +27,52 @@ type Hooks struct {
 	// so the replay HTTP transport pins a specific cert (e.g. cluster-mode
 	// replay against a short-lived pod with a self-signed keystore).
 	tlsConfig *tls.Config
+	// peerOwnerChecker, when non-nil and the run owns the launched app
+	// (!h.noAgent && h.appAt == nil), is forwarded to
+	// pkg.SimulationConfig.PeerOwnerChecker so automatic local TLS trust can
+	// verify the live peer TCP 4-tuple.
+	peerOwnerChecker pkg.ReplayPeerOwnerChecker
+	// noAgent records the runsWithoutAgent(cfg) decision made when the hooks
+	// were constructed so path-prefix-only --base-path runs (where h.appAt is
+	// nil) still suppress automatic peer-ownership TLS trust.
+	noAgent bool
+	// cleartextGRPCFallbackHost, when non-empty, names the single non-loopback
+	// host the caller opted into for SimulateGRPC's non-TLS cleartext fallback.
+	cleartextGRPCFallbackHost string
+	// tlsVerifiedAddrs tracks peer addresses whose TLS handshake succeeded in
+	// this replay run so later calls to the same address never downgrade.
+	tlsVerifiedOnce  sync.Once
+	tlsVerifiedAddrs *pkg.TLSVerifiedAddrSet
 	// appAt is where the app is when the run has no agent and its base path
 	// names a host (see runsWithoutAgent): the base path, read. It is nil for
 	// every other run, a base path that is only a path prefix included. It is
 	// set once, when the hooks are made, as the replayer makes its own
 	// decision once: a command set or cleared after that changes neither.
 	appAt *url.URL
+	// beforeRequestWrite, when installed by a caller (e.g. enterprise), runs
+	// at GotConn (right before request bytes are written) with the elapsed real
+	// time since BeforeSimulate began. When it re-anchors the clock, it returns
+	// the instant before the successful re-anchor call and ok=true so the
+	// reported send lag reflects the refreshed clock.
+	beforeRequestWrite BeforeRequestWriteHook
 	// Each keeps the note of its name to one line a run.
 	hostUnused, portUnused, recordedHostUnsent sync.Once
+}
+
+// BeforeRequestWriteHook runs immediately before a simulated request is
+// written on its connection (httptrace GotConn for HTTP/streaming, before
+// NewStream for gRPC). sinceFreeze is the real elapsed time since
+// BeforeSimulate began. Returning ok=true with a non-zero reanchoredAt resets
+// the lag measurement origin to reanchoredAt. Returning a non-nil error aborts
+// the request before any bytes reach the app and fails the test case with that
+// error.
+type BeforeRequestWriteHook func(ctx context.Context, tc *models.TestCase, at *time.Time, testSetID string, sinceFreeze time.Duration) (reanchoredAt time.Time, ok bool, err error)
+
+// SetBeforeRequestWrite installs a hook invoked immediately before each
+// simulated request is written to the application connection. Call before
+// SimulateRequest.
+func (h *Hooks) SetBeforeRequestWrite(fn BeforeRequestWriteHook) {
+	h.beforeRequestWrite = fn
 }
 
 // SetReplayTLSConfig installs a *tls.Config that the replay HTTP client
@@ -41,6 +80,39 @@ type Hooks struct {
 // stdlib system-pool default.
 func (h *Hooks) SetReplayTLSConfig(c *tls.Config) {
 	h.tlsConfig = c
+}
+
+// SetReplayPeerOwnerChecker installs a checker that reports whether a live
+// replay TCP peer belongs to the application process scope Keploy launched.
+// Forwarded only when Keploy owns the app (not --base-path without an agent)
+// and ignored when an explicit ReplayTLSConfig is installed. Call before
+// SimulateRequest. nil disables automatic peer-ownership TLS trust.
+func (h *Hooks) SetReplayPeerOwnerChecker(fn pkg.ReplayPeerOwnerChecker) {
+	h.peerOwnerChecker = fn
+}
+
+func (h *Hooks) effectivePeerOwnerChecker() pkg.ReplayPeerOwnerChecker {
+	if h.noAgent || h.appAt != nil {
+		return nil
+	}
+	return h.peerOwnerChecker
+}
+
+// SetCleartextGRPCFallbackHost names the single non-loopback host (hostname or
+// IP literal, without port) for which SimulateGRPC may fall back to cleartext
+// HTTP/2 when a :scheme https call receives a non-TLS answer. Empty string
+// disables non-loopback fallback.
+func (h *Hooks) SetCleartextGRPCFallbackHost(host string) {
+	h.cleartextGRPCFallbackHost = strings.TrimSpace(host)
+}
+
+func (h *Hooks) verifiedTLSAddrs() *pkg.TLSVerifiedAddrSet {
+	h.tlsVerifiedOnce.Do(func() {
+		if h.tlsVerifiedAddrs == nil {
+			h.tlsVerifiedAddrs = pkg.NewTLSVerifiedAddrSet()
+		}
+	})
+	return h.tlsVerifiedAddrs
 }
 
 func NewHooks(logger *zap.Logger, cfg *config.Config, instrumentation Instrumentation) TestHooks {
@@ -54,6 +126,7 @@ func newHooks(logger *zap.Logger, cfg *config.Config, instrumentation Instrument
 		cfg:             cfg,
 		logger:          logger,
 		instrumentation: instrumentation,
+		noAgent:         noAgent,
 	}
 	if !noAgent {
 		return h
@@ -72,6 +145,81 @@ type realSimulator interface {
 	BeforeSimulateReal(ctx context.Context, timestamp *time.Time, testSetID, tcName string, real []string) error
 }
 
+// afterSimulateLagClient is an agent client that reports the measured
+// freeze-to-send lag alongside AfterSimulate (AgentClient.AfterSimulateWithLag).
+type afterSimulateLagClient interface {
+	AfterSimulateWithLag(ctx context.Context, tcName, testSetID string, sendLag time.Duration) error
+}
+
+// beforeSimulateReanchorClient is an agent client that sends a pre-write
+// Reanchor=true BeforeSimulate request (AgentClient.BeforeSimulateReanchor).
+type beforeSimulateReanchorClient interface {
+	BeforeSimulateReanchor(ctx context.Context, timestamp *time.Time, testSetID, tcName string) (bool, error)
+}
+
+// BeforeSimulateReanchor delegates a pre-write clock re-anchor request to the
+// underlying instrumentation client, failing closed to (false, nil) when the
+// client does not support it.
+func (h *Hooks) BeforeSimulateReanchor(ctx context.Context, timestamp *time.Time, testSetID, tcName string) (bool, error) {
+	if rc, ok := h.instrumentation.(beforeSimulateReanchorClient); ok {
+		return rc.BeforeSimulateReanchor(ctx, timestamp, testSetID, tcName)
+	}
+	return false, nil
+}
+
+func (h *Hooks) afterSimulate(ctx context.Context, tcName, testSetID string, sendLag time.Duration) error {
+	if sendLag > 0 {
+		if lc, ok := h.instrumentation.(afterSimulateLagClient); ok {
+			return lc.AfterSimulateWithLag(ctx, tcName, testSetID, sendLag)
+		}
+	}
+	return h.instrumentation.AfterSimulate(ctx, tcName, testSetID)
+}
+
+// makeSendWindowTracker builds the GotConn callback and lag getter for one
+// simulated test case. freezeBegan must be captured immediately before
+// beforeSimulate so any stall inside BeforeSimulate, on the hook HTTP round
+// trip, or between BeforeSimulate and connection readiness is included.
+func (h *Hooks) makeSendWindowTracker(hookCtx context.Context, tc *models.TestCase, at *time.Time, testSetID string, freezeBegan time.Time) (func(context.Context) error, func() time.Duration) {
+	if provenswitch.On() && len(tc.Real) > 0 {
+		return nil, func() time.Duration { return 0 }
+	}
+	var (
+		mu          sync.Mutex
+		anchor      = freezeBegan
+		measuredLag time.Duration
+	)
+	onGotConn := func(_ context.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
+		lag := time.Since(anchor)
+		if lag < 0 {
+			lag = 0
+		}
+		if h.beforeRequestWrite != nil && at != nil && !at.IsZero() {
+			newAnchor, ok, err := h.beforeRequestWrite(hookCtx, tc, at, testSetID, lag)
+			if err != nil {
+				return err
+			}
+			if ok && !newAnchor.IsZero() {
+				anchor = newAnchor
+				lag = time.Since(anchor)
+				if lag < 0 {
+					lag = 0
+				}
+			}
+		}
+		measuredLag = lag
+		return nil
+	}
+	getLag := func() time.Duration {
+		mu.Lock()
+		defer mu.Unlock()
+		return measuredLag
+	}
+	return onGotConn, getLag
+}
+
 // beforeSimulate runs the before-simulate hook, which puts the run's clock at
 // the test case's recorded request (at), or, under the proven switch for a
 // test case whose recording lists mock.real destinations, then on real time
@@ -82,7 +230,7 @@ func (h *Hooks) beforeSimulate(ctx context.Context, tc *models.TestCase, at *tim
 	if provenswitch.On() && len(tc.Real) > 0 {
 		rs, ok := h.instrumentation.(realSimulator)
 		if !ok {
-			return fmt.Errorf("test case %s uses mock.real (%s), and this keploy's agent client cannot put it on the real clock", tc.Name, strings.Join(tc.Real, ", "))
+			return pkg.WrapSendAborted(fmt.Errorf("test case %s uses mock.real (%s), and this keploy's agent client cannot put it on the real clock", tc.Name, strings.Join(tc.Real, ", ")))
 		}
 		if err := rs.BeforeSimulateReal(ctx, at, testSetID, tc.Name, tc.Real); err != nil {
 			// Whatever the hook began (a freeze, a coverage window) ends,
@@ -90,7 +238,7 @@ func (h *Hooks) beforeSimulate(ctx context.Context, tc *models.TestCase, at *tim
 			if afterErr := h.instrumentation.AfterSimulate(ctx, tc.Name, testSetID); afterErr != nil {
 				utils.LogError(h.logger, afterErr, "failed to call AfterSimulate hook")
 			}
-			return err
+			return pkg.WrapSendAborted(err)
 		}
 		return nil
 	}
@@ -145,9 +293,11 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 
 	switch tc.Kind {
 	case models.HTTP:
+		freezeBegan := time.Now()
 		if err := h.beforeSimulate(hookCtx, tc, &tc.HTTPReq.Timestamp, testSetID); err != nil {
 			return nil, err
 		}
+		onGotConn, getSendLag := h.makeSendWindowTracker(hookCtx, tc, &tc.HTTPReq.Timestamp, testSetID, freezeBegan)
 
 		hostToUse := h.cfg.Test.Host
 		if hostToUse == "" {
@@ -173,17 +323,20 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			APITimeout: h.cfg.Test.APITimeout,
 			// Under the switch only the user's own apiTimeout bounds the
 			// app's answer (rule 15, row W1).
-			Unbounded:       provenswitch.On() && !h.cfg.Test.APITimeoutSet,
-			ConfigPort:      configPort,
-			KeployPath:      h.cfg.Path,
-			ConfigHost:      hostToUse,
-			URLReplacements: urlReplacements,
-			PortMappings:    portMappings,
-			TargetFromURL:   h.appAt != nil,
-			TLSConfig:       h.tlsConfig,
+			Unbounded:        provenswitch.On() && !h.cfg.Test.APITimeoutSet,
+			ConfigPort:       configPort,
+			KeployPath:       h.cfg.Path,
+			ConfigHost:       hostToUse,
+			URLReplacements:  urlReplacements,
+			PortMappings:     portMappings,
+			TargetFromURL:    h.appAt != nil,
+			TLSConfig:        h.tlsConfig,
+			PeerOwnerChecker: h.effectivePeerOwnerChecker(),
 
+			TLSVerifiedAddrs:    h.verifiedTLSAddrs(),
 			AppPortReachability: h.appPortReachability(),
 			PublishedPort:       publishedPortsOf(h.logger, h.instrumentation).of(testSetID),
+			OnGotConn:           onGotConn,
 		}
 		if h.appAt != nil {
 			cfg.SentTo = func(target *url.URL, host, recordedHost string) { h.noteWhereSent(ctx, target, host, recordedHost) }
@@ -194,7 +347,7 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			h.logger.Debug("Simulating HTTP streaming request", zap.Any("Test case", tc.Name))
 			resp, err := pkg.SimulateHTTPStreaming(ctx, tc, testSetID, h.logger, cfg)
 
-			if afterErr := h.instrumentation.AfterSimulate(hookCtx, tc.Name, testSetID); afterErr != nil {
+			if afterErr := h.afterSimulate(hookCtx, tc.Name, testSetID, getSendLag()); afterErr != nil {
 				utils.LogError(h.logger, afterErr, "failed to call AfterSimulate hook")
 			}
 
@@ -207,16 +360,17 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 		h.logger.Debug("Simulating HTTP request", zap.String("testcase", tc.Name), zap.Any("metadata", utils.URLLogMeta(string(tc.HTTPReq.Method), tc.HTTPReq.URL)))
 		resp, err := pkg.SimulateHTTP(ctx, tc, testSetID, h.logger, cfg)
 
-		if err := h.instrumentation.AfterSimulate(hookCtx, tc.Name, testSetID); err != nil {
+		if err := h.afterSimulate(hookCtx, tc.Name, testSetID, getSendLag()); err != nil {
 			utils.LogError(h.logger, err, "failed to call AfterSimulate hook")
 		}
 
 		return resp, err
 	case models.GRPC_EXPORT:
-
+		freezeBegan := time.Now()
 		if err := h.beforeSimulate(hookCtx, tc, &tc.GrpcReq.Timestamp, testSetID); err != nil {
 			return nil, err
 		}
+		onGotConn, getSendLag := h.makeSendWindowTracker(hookCtx, tc, &tc.GrpcReq.Timestamp, testSetID, freezeBegan)
 
 		// The test case by its name and its method's path by its shape, as
 		// an HTTP test's request: the report names the method whole.
@@ -240,7 +394,25 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 			configPort = ps.Port
 		}
 
+		// An explicit --base-path http://host[:port] opts ONLY that exact
+		// host and port into SimulateGRPC's non-TLS cleartext fallback (never
+		// https://, never other ports on the same host, never replaceWith
+		// destinations, and still blocked once TLS succeeds to that address).
+		var cleartextFallbackTarget string
+		if h.appAt != nil && strings.EqualFold(h.appAt.Scheme, "http") {
+			if host, port := h.appAt.Hostname(), portOf(h.appAt); host != "" && port != "" {
+				cleartextFallbackTarget = net.JoinHostPort(host, port)
+			}
+		}
+
 		resp, err := pkg.SimulateGRPC(ctx, tc, testSetID, h.logger, pkg.SimulationConfig{
+			// A call recorded over TLS is replayed over TLS, verified as
+			// an HTTPS test case is (SetReplayTLSConfig).
+			TLSConfig:                   h.tlsConfig,
+			PeerOwnerChecker:            h.effectivePeerOwnerChecker(),
+			CleartextGRPCFallbackHost:   h.cleartextGRPCFallbackHost,
+			CleartextGRPCFallbackTarget: cleartextFallbackTarget,
+			TLSVerifiedAddrs:            h.verifiedTLSAddrs(),
 			// Bounds the response drain. Without it a bidi stream the server
 			// holds open hangs the whole test set instead of failing one case.
 			APITimeout: h.cfg.Test.APITimeout,
@@ -256,9 +428,10 @@ func (h *Hooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSe
 
 			AppPortReachability: h.appPortReachability(),
 			PublishedPort:       publishedPortsOf(h.logger, h.instrumentation).of(testSetID),
+			OnGotConn:           onGotConn,
 		})
 
-		if err := h.instrumentation.AfterSimulate(hookCtx, tc.Name, testSetID); err != nil {
+		if err := h.afterSimulate(hookCtx, tc.Name, testSetID, getSendLag()); err != nil {
 			utils.LogError(h.logger, err, "failed to call AfterSimulate hook")
 		}
 
@@ -461,8 +634,9 @@ func WithSetHalt(ctx context.Context, reason string) context.Context {
 
 // SetHalt reports whether ctx, the context a TestHooks' AfterTestSetRun is
 // called with, says that set halted: its application exited (APP_HALTED,
-// APP_FAULT, or a docker compose stack that went down under it), or an
-// internal error of keploy's stopped the run in it (INTERNAL_ERR). reason is
+// APP_FAULT, or a docker compose stack that went down under it), its
+// application never became ready by the readiness ceiling (INTERNAL_ERR), or
+// an internal error of keploy's stopped the run in it (INTERNAL_ERR). reason is
 // what the run's stop names the set with, such as "the application exited
 // during test-set test-set-0 with exit code 4: ...", and the run fails for
 // it. Its tests that got no verdict got none because of this end, not for a
@@ -502,6 +676,32 @@ func WithSetHaltAppLogs(ctx context.Context, appLogs string) context.Context {
 func SetHaltAppLogs(ctx context.Context) string {
 	appLogs, _ := ctx.Value(setHaltAppLogsKey{}).(string)
 	return appLogs
+}
+
+// setRefusalKey marks the context AfterTestSetRun is called with for a set
+// that failSetRefusedMock refused (WithSetRefusal).
+type setRefusalKey struct{}
+
+// WithSetRefusal is ctx for AfterTestSetRun of a set that failed unrun because
+// one of its mocks was refused (models.MockPayloadRefusal). The replayer calls
+// it; a TestHooks implementation's tests call it to build the context that end
+// is told with. Passing a nil refusal returns ctx unchanged.
+func WithSetRefusal(ctx context.Context, refusal *models.MockPayloadRefusal) context.Context {
+	if refusal == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, setRefusalKey{}, refusal)
+}
+
+// SetRefusal reports whether ctx, the context a TestHooks' AfterTestSetRun is
+// called with, says that set was refused unrun because one of its mocks was
+// refused (models.MockPayloadRefusal). When ok is true, refusal is non-nil.
+func SetRefusal(ctx context.Context) (refusal *models.MockPayloadRefusal, ok bool) {
+	refusal, ok = ctx.Value(setRefusalKey{}).(*models.MockPayloadRefusal)
+	if !ok || refusal == nil {
+		return nil, false
+	}
+	return refusal, true
 }
 
 // agentGoneKey marks a context whose run has no agent left to call

@@ -95,6 +95,8 @@ type scopedMockDb struct {
 	lastScope string
 }
 
+var _ integrations.AbsentNamesMatcher = (*scopedMockDb)(nil)
+
 // workerView is what a scoped call may see, resolved for one read.
 type workerView struct {
 	allow    map[string]struct{}
@@ -546,10 +548,69 @@ var _ integrations.StartupOwner = (*scopedMockDb)(nil)
 func (s *scopedMockDb) Unheld() string { return integrations.UnheldWhy(s.MockMemDb) }
 
 var (
-	_ integrations.RoundHolder  = (*scopedMockDb)(nil)
-	_ integrations.UnheldTeller = (*scopedMockDb)(nil)
-	_ integrations.TestOwner    = (*scopedMockDb)(nil)
+	_ integrations.RoundHolder             = (*scopedMockDb)(nil)
+	_ integrations.UnheldTeller            = (*scopedMockDb)(nil)
+	_ integrations.TestOwner               = (*scopedMockDb)(nil)
+	_ integrations.AbsentPropagatedMatcher = (*scopedMockDb)(nil)
+	_ integrations.AbsentVerdictMatcher    = (*scopedMockDb)(nil)
+	_ integrations.AbsentNamesMatcher      = (*scopedMockDb)(nil)
+	_ integrations.Pass1AbsentTolerator    = (*scopedMockDb)(nil)
 )
+
+// AbsentOK forwards integrations.AbsentPropagatedMatcher through scopedMockDb.
+func (s *scopedMockDb) AbsentOK(m *models.Mock) func(key, recVal string) bool {
+	if ap, ok := s.MockMemDb.(integrations.AbsentPropagatedMatcher); ok {
+		return ap.AbsentOK(m)
+	}
+	return nil
+}
+
+// RecordServedAbsentExcused forwards integrations.AbsentPropagatedMatcher
+// through scopedMockDb.
+func (s *scopedMockDb) RecordServedAbsentExcused(m *models.Mock, keys []string) {
+	if ap, ok := s.MockMemDb.(integrations.AbsentPropagatedMatcher); ok {
+		ap.RecordServedAbsentExcused(m, keys)
+	}
+}
+
+// AbsentVerdict forwards integrations.AbsentVerdictMatcher through scopedMockDb.
+func (s *scopedMockDb) AbsentVerdict(mk *models.Mock) func(key, recVal string) integrations.AbsentHeaderVerdict {
+	return integrations.AbsentVerdictFor(s.MockMemDb, mk)
+}
+
+// HasAbsentNames forwards integrations.AbsentNamesMatcher through scopedMockDb.
+func (s *scopedMockDb) HasAbsentNames() bool {
+	if am, ok := s.MockMemDb.(integrations.AbsentNamesMatcher); ok {
+		return am.HasAbsentNames()
+	}
+	return false
+}
+
+// AbsentNameOK forwards integrations.AbsentNamesMatcher through scopedMockDb.
+func (s *scopedMockDb) AbsentNameOK(key string) bool {
+	if fn := integrations.AbsentNamesFor(s.MockMemDb); fn != nil {
+		return fn(key)
+	}
+	return false
+}
+
+// RecordExcusedAbsentHeaderNames forwards integrations.AbsentNamesMatcher
+// through scopedMockDb.
+func (s *scopedMockDb) RecordExcusedAbsentHeaderNames(mk *models.Mock, excusals []models.ExcusedAbsentHeader) {
+	integrations.RecordExcusedAbsentHeaderNames(s.MockMemDb, mk, excusals)
+}
+
+// TolerateAbsentHeaderKeys forwards integrations.Pass1AbsentTolerator through
+// scopedMockDb.
+func (s *scopedMockDb) TolerateAbsentHeaderKeys() bool {
+	return integrations.TolerateAbsentHeaderKeysFor(s.MockMemDb)
+}
+
+// IsExplicitWorkerOrStartup forwards integrations.Pass1AbsentTolerator through
+// scopedMockDb.
+func (s *scopedMockDb) IsExplicitWorkerOrStartup(name string) bool {
+	return integrations.IsExplicitWorkerOrStartupFor(s.MockMemDb, name)
+}
 
 // passThrough reports whether this view passes every read and consume
 // straight to the store it wraps: while the store serves each test exactly
@@ -809,6 +870,19 @@ func (s *scopedMockDb) RangePerTestMocksInWindow(fn func(*models.Mock) bool) err
 	})
 }
 
+func (s *scopedMockDb) BaseMockDb() integrations.MockMemDb { return s.MockMemDb }
+
+// FilterWindowChunk implements integrations.WindowChunkFilter so transient
+// giant-cohort chunks streamed off-heap honor s's worker scope and any nested
+// heldScope / MockManager exact view filters identically to GetUnFilteredMocks.
+func (s *scopedMockDb) FilterWindowChunk(chunk []*models.Mock) []*models.Mock {
+	out, _ := s.keep(chunk, nil)
+	if f, ok := s.MockMemDb.(integrations.WindowChunkFilter); ok {
+		out = f.FilterWindowChunk(out)
+	}
+	return out
+}
+
 func (s *scopedMockDb) GetSessionMocks() ([]*models.Mock, error) {
 	return s.keep(s.MockMemDb.GetSessionMocks())
 }
@@ -1031,6 +1105,12 @@ func (s *scopedMockDb) BackgroundCursor() (integrations.MockCursor, bool) {
 		return nil, false
 	}
 	return scopedBackgroundCursor{s: s, inner: inner}, true
+}
+
+// StartupCutoff forwards the store's first-recorded-test cutoff through the
+// scoped view.
+func (s *scopedMockDb) StartupCutoff() time.Time {
+	return integrations.StartupCutoffOf(s.MockMemDb)
 }
 
 // scopedBackgroundCursor is the store's background cursor through a scoped
@@ -1361,7 +1441,39 @@ func (s *scopedMockDb) ClaimOnce(key string) bool {
 	return s.MockMemDb.ClaimOnce(key)
 }
 
-var _ integrations.MockMemDb = (*scopedMockDb)(nil)
+// ClaimStartupWireLog forwards integrations.StartupServeTracker to the
+// underlying MockManager so scoped connections share its once-per-(staging
+// epoch, name) startup wire logging.
+func (s *scopedMockDb) ClaimStartupWireLog(name string) (string, bool) {
+	if st, ok := s.MockMemDb.(integrations.StartupServeTracker); ok {
+		return st.ClaimStartupWireLog(name)
+	}
+	return "", false
+}
+
+// LogStartupWireServed forwards integrations.StartupServeTracker to the
+// underlying MockManager.
+func (s *scopedMockDb) LogStartupWireServed(name, kind, phase string, writtenBytes int64, wireDigest string, complete bool) {
+	if st, ok := s.MockMemDb.(integrations.StartupServeTracker); ok {
+		st.LogStartupWireServed(name, kind, phase, writtenBytes, wireDigest, complete)
+	}
+}
+
+// WantStartupWireDigest forwards integrations.StartupWireDigestOpt to the
+// underlying MockManager so scoped connections skip SHA-256 wire hashing when
+// DEBUG logging is off or name is already sealed in this epoch.
+func (s *scopedMockDb) WantStartupWireDigest(name string) bool {
+	if opt, ok := s.MockMemDb.(integrations.StartupWireDigestOpt); ok {
+		return opt.WantStartupWireDigest(name)
+	}
+	return false
+}
+
+var (
+	_ integrations.MockMemDb            = (*scopedMockDb)(nil)
+	_ integrations.StartupServeTracker  = (*scopedMockDb)(nil)
+	_ integrations.StartupWireDigestOpt = (*scopedMockDb)(nil)
+)
 
 func (s *scopedMockDb) GetFilteredMocksByKind(kind models.Kind) ([]*models.Mock, error) {
 	if bk, ok := s.MockMemDb.(interface {
@@ -1393,6 +1505,35 @@ func (s *scopedMockDb) GetStartupMocksByKind(kind models.Kind) ([]*models.Mock, 
 		return s.keep(bk.GetStartupMocksByKind(kind))
 	}
 	return s.keep(s.MockMemDb.GetStartupMocks())
+}
+
+func (s *scopedMockDb) GetStagedStartupMocksByKind(kind models.Kind) ([]*models.Mock, error) {
+	if sr, ok := s.MockMemDb.(integrations.StagedStartupReader); ok {
+		return s.keep(sr.GetStagedStartupMocksByKind(kind))
+	}
+	return nil, nil
+}
+
+func (s *scopedMockDb) StagedStartupGeneration() uint64 {
+	var gen uint64
+	if sr, ok := s.MockMemDb.(integrations.StagedStartupReader); ok {
+		gen = sr.StagedStartupGeneration()
+	}
+	return gen + s.viewVersion()
+}
+
+var _ integrations.StagedStartupReader = (*scopedMockDb)(nil)
+
+func (s *scopedMockDb) MatchReadThrough(live *models.Mock) (*models.Mock, bool) {
+	if s == nil || s.MockMemDb == nil {
+		return nil, false
+	}
+	if !s.passThrough() && !s.live {
+		if v := s.current(); v.refused != "" {
+			return nil, false
+		}
+	}
+	return integrations.MatchReadThrough(s.MockMemDb, live)
 }
 
 // SetWorkerScope registers (or replaces) the per-test mock allowlist for a

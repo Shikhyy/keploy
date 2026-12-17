@@ -6,7 +6,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/async"
+	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -29,7 +31,7 @@ func TestSetMocksWithWindowCountsTestWindowsOnly(t *testing.T) {
 	afterTest1.Spec.Async.AnchorPos = 1
 	p.LoadAsyncMocks([]*models.Mock{asyncMock("L", 1, "boot"), afterTest1})
 	served := func() string {
-		rec, _, _ := eng.Decide(ctx, lane, &models.Mock{})
+		rec, _, _, _ := eng.Decide(ctx, lane, &models.Mock{})
 		if rec == nil {
 			return "<keep-alive>"
 		}
@@ -80,7 +82,6 @@ func (fakeAsyncParser) MatchesLane(_ *models.Mock, _ models.AsyncLane) bool { re
 func (fakeAsyncParser) MatchRequestShape(_ context.Context, _, _ *models.Mock, _ models.AsyncLane) (bool, string) {
 	return true, ""
 }
-func (fakeAsyncParser) EmptyResponse(_ models.AsyncLane) ([]byte, error)           { return []byte("KA"), nil }
 func (fakeAsyncParser) ResponseValueKey(_ *models.Mock, _ models.AsyncLane) string { return "" }
 
 func asyncMock(lane string, seq int, body string) *models.Mock {
@@ -105,7 +106,7 @@ func TestLoadAsyncMocksForwardsToEngine(t *testing.T) {
 	nonAsync := &models.Mock{Kind: models.HTTP, Spec: models.MockSpec{Metadata: map[string]string{}}}
 	p.LoadAsyncMocks([]*models.Mock{asyncMock("L", 1, "a"), nonAsync, asyncMock("L", 2, "b")})
 
-	rec, _, _ := eng.Decide(context.Background(), lane, &models.Mock{})
+	rec, _, _, _ := eng.Decide(context.Background(), lane, &models.Mock{})
 	if rec == nil || rec.Spec.HTTPResp.Body != "b" {
 		t.Fatalf("want newest same-AnchorPos epoch 'b', got %v", rec)
 	}
@@ -138,7 +139,7 @@ func TestLoadAsyncMocksFlushesTheVerdictAtTheBoundary(t *testing.T) {
 		t.Fatalf("loading the first set emitted %d verdict lines, want 0", got)
 	}
 
-	if rec, _, _ := eng.Decide(context.Background(), lane, &models.Mock{}); rec == nil {
+	if rec, _, _, _ := eng.Decide(context.Background(), lane, &models.Mock{}); rec == nil {
 		t.Fatal("precondition: set A must serve")
 	}
 
@@ -161,7 +162,7 @@ func TestLoadAsyncMocksFlushesTheVerdictAtTheBoundary(t *testing.T) {
 	}
 
 	// The flush must not have skipped or reordered the Load itself.
-	rec, _, _ := eng.Decide(context.Background(), lane, &models.Mock{})
+	rec, _, _, _ := eng.Decide(context.Background(), lane, &models.Mock{})
 	if rec == nil || rec.Spec.HTTPResp.Body != "SET-B" {
 		t.Fatalf("after the boundary the engine served %v, want SET-B: the flush "+
 			"displaced the corpus replacement", rec)
@@ -212,7 +213,7 @@ func TestExactServingAdvancesTheAsyncLanesAsPerTestWindowsDid(t *testing.T) {
 			at := t0.Add(time.Duration(i) * time.Minute)
 			require.NoError(t, p.SetMocksWithWindow(ctx, nil, nil, at, at.Add(time.Second)))
 		}
-		rec, _, _ := eng.Decide(ctx, lane, &models.Mock{})
+		rec, _, _, _ := eng.Decide(ctx, lane, &models.Mock{})
 		body := "<keep-alive>"
 		if rec != nil {
 			body = rec.Spec.HTTPResp.Body
@@ -224,4 +225,128 @@ func TestExactServingAdvancesTheAsyncLanesAsPerTestWindowsDid(t *testing.T) {
 	require.Equal(t, "after-test-1", wantBody, "the per-test windows control")
 	require.Equal(t, wantN, gotN, "exact serving advanced the lanes a different number of times")
 	require.Equal(t, wantBody, gotBody)
+}
+
+func TestProxyNewWiresSyncMockAsyncMatcher(t *testing.T) {
+	mgr := isolateGlobalSyncMock(t)
+
+	cfg := config.New()
+	cfg.Async.Lanes = []models.AsyncLane{{
+		Name:       "config-watch",
+		Type:       "httpPoll",
+		Match:      map[string]string{"host": "config.internal", "path": "/v1/flags"},
+		MatchQuery: map[string]string{"watch": "true"},
+	}}
+	p := New(zap.NewNop(), nil, cfg)
+	require.NoError(t, p.InitIntegrations(context.Background()))
+
+	out := make(chan *models.Mock, 8)
+	mgr.StartRecordSession()
+	mgr.SetOutputChannel(out)
+	mgr.SetFirstRequestSignaled()
+	now := time.Now()
+	bootBase := now.Add(-2 * time.Minute)
+	for i := 0; i < models.StartupMockTestCaseWindow; i++ {
+		ws := bootBase.Add(time.Duration(i) * time.Second)
+		mgr.ResolveRange(ws, ws.Add(50*time.Millisecond), "boot", true, false)
+	}
+
+	watch := &models.Mock{
+		Kind: models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type":                     "mocks",
+				models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+			},
+			HTTPReq: &models.HTTPReq{
+				Method:    models.Method("GET"),
+				URL:       "http://config.internal/v1/flags?watch=true",
+				URLParams: map[string]string{"watch": "true"},
+				Header:    map[string]string{"Host": "config.internal"},
+			},
+			HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"v":1}`},
+			ReqTimestampMock: now.Add(-15 * time.Second),
+			ResTimestampMock: now,
+		},
+	}
+	regular := &models.Mock{
+		Kind: models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type":                     "mocks",
+				models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+			},
+			HTTPReq: &models.HTTPReq{
+				Method:    models.Method("GET"),
+				URL:       "http://config.internal/v1/flags?watch=false",
+				URLParams: map[string]string{"watch": "false"},
+				Header:    map[string]string{"Host": "config.internal"},
+			},
+			HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"v":0}`},
+			ReqTimestampMock: now.Add(-15 * time.Second),
+			ResTimestampMock: now,
+		},
+	}
+
+	mgr.AddMock(watch)
+	mgr.AddMock(regular)
+	require.True(t, watch.TestModeInfo.IsAsyncLane, "watch mock matching Async.Lanes must be tagged IsAsyncLane")
+	require.Nil(t, watch.Spec.Async, "syncMock must leave Spec.Async nil for downstream AsyncRecorder")
+	require.False(t, regular.TestModeInfo.IsAsyncLane, "non-matching HTTP mock must not be tagged IsAsyncLane")
+
+	mgr.ResolveRange(now.Add(-50*time.Millisecond), now, "fresh", true, false)
+	var emitted []*models.Mock
+	for {
+		select {
+		case mk := <-out:
+			if mk != nil && !mk.IsReadThrough() {
+				emitted = append(emitted, mk)
+			}
+		default:
+			goto done
+		}
+	}
+done:
+	require.Len(t, emitted, 1, "only the matching watch mock should survive StaleHorizon")
+	require.Same(t, watch, emitted[0])
+	require.Nil(t, emitted[0].Spec.Async)
+}
+
+func TestProxyNewWithoutLanesPreservesExistingAsyncMatcher(t *testing.T) {
+	mgr := isolateGlobalSyncMock(t)
+
+	called := false
+	mgr.SetAsyncMatcher(func(m *models.Mock) bool {
+		called = true
+		return m != nil && m.Name == "embedder-watch"
+	})
+
+	// Creating a proxy with no configured async lanes must not clear a
+	// matcher an embedder previously installed on syncMock.Get().
+	cfg := config.New()
+	_ = New(zap.NewNop(), nil, cfg)
+
+	// Bind a local output channel before AddMock so the synthetic watch mock
+	// (which has nil Spec.HTTPReq) forwards straight to out instead of sitting
+	// buffered in syncMock.Get() for a later test to inherit.
+	out := make(chan *models.Mock, 4)
+	mgr.StartRecordSession()
+	mgr.SetOutputChannel(out)
+	watch := &models.Mock{
+		Kind: models.HTTP,
+		Name: "embedder-watch",
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks", models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
+			ReqTimestampMock: time.Now(),
+		},
+	}
+	mgr.AddMock(watch)
+	require.True(t, called, "proxy.New with no Async.Lanes must not clear an existing syncMock async matcher")
+	require.True(t, watch.TestModeInfo.IsAsyncLane, "pre-installed async matcher must still tag matching mocks")
+	select {
+	case got := <-out:
+		require.Same(t, watch, got, "bound output channel must receive the watch mock directly instead of buffering it")
+	default:
+		t.Fatal("watch mock was buffered instead of delivered to the bound output channel")
+	}
 }

@@ -92,11 +92,12 @@ def get(path):
 
 # The agent must refuse a control-plane caller with no credential. Its token
 # reaches it through compose: the generated agent service names it without a
-# value and compose copies it from the environment keploy runs compose in. That
-# handoff fails OPEN — an agent that got no token serves everything and every
-# assertion below still passes — so it is checked here directly, from inside
-# the agent's network namespace, at the address keploy exports for exactly
-# this kind of caller.
+# value and compose copies it from the environment keploy runs compose in. An
+# agent of this release that got no token refuses to start; an older agent
+# image, or a regression, would serve everything while every assertion below
+# still passed — so it is checked here directly, from inside the agent's
+# network namespace, at the address keploy exports for exactly this kind of
+# caller.
 import urllib.error
 # Under `keploy record` (RECORD_APP=1) the runner is just the recorded app:
 # keploy exports no mock agent address for it, so it skips the mock
@@ -236,8 +237,8 @@ YML
 assert_agent_guarded() {
   local log=$1
   grep -q "AGENT REFUSED AN UNAUTHENTICATED CALLER" "$log" || { echo "FAIL: $log: the runner never saw the agent refuse an unauthenticated call"; FAIL=1; }
-  if grep -qE "running WITHOUT authentication|NOT enforcing control-plane authentication" "$log"; then
-    echo "FAIL: $log: the agent came up without its control-plane token — the compose handoff is broken"; FAIL=1
+  if grep -qE "running WITHOUT authentication|NOT enforcing control-plane authentication|no control-plane token" "$log"; then
+    echo "FAIL: $log: the agent had no control-plane token (it came up without one, or refused to start) — the compose handoff is broken"; FAIL=1
   fi
 }
 
@@ -316,7 +317,7 @@ assert_agent_guarded rep.log
 # known, and this run -- every answer from the recording -- must be PROVEN.
 grep -q 'mock replay summary.*"missed": 0' rep.log || { echo "FAIL: the replay's outcome was not read back from the stopped agent (consumed/missed unknown)"; FAIL=1; }
 grep -q 'mock replay summary.*"consumed": [1-9]' rep.log || { echo "FAIL: the replay served every answer from the recording, and its outcome says it served none"; FAIL=1; }
-grep -q "incomplete" rep.log && { echo "FAIL: the replay summary is incomplete under compose"; FAIL=1; }
+grep -qF 'mock replay summary (incomplete' rep.log && { echo "FAIL: the replay summary is incomplete under compose"; FAIL=1; }
 sudo grep -q '^isolated: true' keploy/e2e/last-replay.yaml || { echo "FAIL: the receipt does not prove the run isolated:"; sudo cat keploy/e2e/last-replay.yaml; FAIL=1; }
 # The test's verdict and window reached the CLI from the stopped agent.
 sudo grep -A1 -x '    - name: compose_test' keploy/e2e/last-replay-tests.yaml | grep -x '      outcome: passed' >/dev/null || { echo "FAIL: the replay does not know the scoped test passed under compose:"; sudo cat keploy/e2e/last-replay-tests.yaml; FAIL=1; }

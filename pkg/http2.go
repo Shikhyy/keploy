@@ -3,13 +3,20 @@ package pkg
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
+	"crypto/tls"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"net"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +24,7 @@ import (
 
 	"github.com/protocolbuffers/protoscope"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/neterr"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"golang.org/x/net/http2"
@@ -168,6 +176,24 @@ type HTTP2StreamState struct {
 	grpcReq  *models.GrpcReq
 	grpcResp *models.GrpcResp
 
+	// Each side's DATA bytes once it has ended, and its header fields as
+	// they came, every value of a repeated name kept (GrpcHeaders keeps
+	// one): the request's own block, the response's, and its trailers'.
+	// What they are is decided once the stream is complete
+	// (GetCompleteStreams): a gRPC call's messages, or an HTTP request's
+	// bodies and headers. The response's side can end before the request's
+	// header block, read on the other direction's goroutine, says which.
+	reqRaw, respRaw                      []byte
+	reqFields, respFields, trailerFields []hpack.HeaderField
+
+	// answerNoted: the stream, an HTTP request, has been listed with its
+	// answer's headers (TakeAnswered); answerUntaken: and not taken yet, so
+	// whether its answer is recorded is still to be decided, and it is not
+	// handed on complete (GetCompleteStreams) until it is. dropped: its
+	// answer is not recorded (Drop): its bytes are not kept, and it is
+	// forgotten once complete.
+	answerNoted, answerUntaken, dropped bool
+
 	// Completion
 	isComplete bool
 }
@@ -181,6 +207,20 @@ type HTTP2Stream struct {
 	// frame was read (HandleFrameRead): the order of the read and the pause,
 	// not the request's time, puts the call in the pause.
 	RequestPaused bool
+	// HTTPReq and HTTPResp, set in place of GRPCReq and GRPCResp, are a
+	// stream that is not a gRPC call (its content-type is not
+	// application/grpc...) as the HTTP request and response it is: an HTTP
+	// request sent over cleartext HTTP/2 (h2c), which shares gRPC's
+	// preface, not its framing. ReqTime and RespTime are its request's first
+	// frame's time and its response's end.
+	HTTPReq           *http.Request
+	HTTPResp          *http.Response
+	ReqTime, RespTime time.Time
+	// MessageErr, when set, says a gRPC call's compressed message cannot be
+	// inflated (ErrUndecodableGrpcMessage), or a side's messages, inflated
+	// and together, come to more than the test-case size limit
+	// (ErrDecompressedTooLarge): the call is no test case.
+	MessageErr error
 }
 
 // DefaultStreamManager implements stream management
@@ -193,6 +233,10 @@ type DefaultStreamManager struct {
 	// Two separate HPACK decoders: one per direction
 	decoderIn  *hpack.Decoder // incoming (client -> server)
 	decoderOut *hpack.Decoder // outgoing (server -> client)
+
+	// answered: HTTP requests whose answer's headers have come, not taken
+	// yet (TakeAnswered).
+	answered []*HTTP2Stream
 }
 
 // NewStreamManager creates a new stream manager
@@ -305,8 +349,13 @@ func (sm *DefaultStreamManager) HandleFrameRead(frame http2.Frame, isOutgoing bo
 		dataCopy := make([]byte, len(f.Data()))
 		copy(dataCopy, f.Data())
 
+		if s.dropped {
+			dataCopy = nil
+		}
 		if isOutgoing {
-			s.respDataFrames = append(s.respDataFrames, dataCopy)
+			if dataCopy != nil {
+				s.respDataFrames = append(s.respDataFrames, dataCopy)
+			}
 			if f.StreamEnded() {
 				s.respEndStreamReceived = true
 				if err := sm.processCompleteMessage(s /*isOutgoing=*/, true); err != nil {
@@ -316,7 +365,9 @@ func (sm *DefaultStreamManager) HandleFrameRead(frame http2.Frame, isOutgoing bo
 				sm.checkStreamCompletion(streamID)
 			}
 		} else {
-			s.reqDataFrames = append(s.reqDataFrames, dataCopy)
+			if dataCopy != nil {
+				s.reqDataFrames = append(s.reqDataFrames, dataCopy)
+			}
 			if f.StreamEnded() {
 				s.reqEndStreamReceived = true
 				if err := sm.processCompleteMessage(s /*isOutgoing=*/, false); err != nil {
@@ -342,6 +393,7 @@ func (sm *DefaultStreamManager) endHeaderBlock(s *HTTP2StreamState, isOutgoing b
 	if err := sm.processHeaderBlock(s, isOutgoing); err != nil {
 		return err
 	}
+	sm.noteAnswerLocked(s)
 	if !isOutgoing {
 		if !s.reqEndsWithBlock {
 			return nil
@@ -438,11 +490,18 @@ func (sm *DefaultStreamManager) processHeaderBlock(s *HTTP2StreamState, isOutgoi
 		h := ProcessHeaders(fields)
 
 		if !s.respHeadersReceived {
+			// An informational answer (100 Continue, 103 Early Hints)
+			// comes before the response's own headers (RFC 9113 §8.1): it
+			// is neither them nor trailers.
+			if strings.HasPrefix(h.PseudoHeaders[":status"], "1") {
+				return nil
+			}
 			// Initial response headers
 			if s.grpcResp == nil {
 				s.grpcResp = &models.GrpcResp{}
 			}
 			s.grpcResp.Headers = *h
+			s.respFields = fields
 			s.respHeadersReceived = true
 			return nil
 		}
@@ -452,6 +511,7 @@ func (sm *DefaultStreamManager) processHeaderBlock(s *HTTP2StreamState, isOutgoi
 			s.grpcResp = &models.GrpcResp{}
 		}
 		s.grpcResp.Trailers = *h
+		s.trailerFields = fields
 		s.respTrailersReceived = true
 		return nil
 
@@ -475,6 +535,7 @@ func (sm *DefaultStreamManager) processHeaderBlock(s *HTTP2StreamState, isOutgoi
 				s.grpcReq = &models.GrpcReq{}
 			}
 			s.grpcReq.Headers = *h
+			s.reqFields = fields
 			s.reqHeadersReceived = true
 			return nil
 		}
@@ -492,20 +553,110 @@ func (sm *DefaultStreamManager) GetCompleteStreams() []*HTTP2Stream {
 	var completed []*HTTP2Stream
 
 	for id, stream := range sm.streams {
+		if stream.isComplete && stream.dropped {
+			delete(sm.streams, id)
+			continue
+		}
+		// Listed since its answer's headers came, and not decided yet: a
+		// stream answer (Drop) must not be handed on as a call before it
+		// is. The emitter's next pass takes it first (TakeAnswered), and
+		// the chunk that completed it is let go only after that pass.
+		if stream.isComplete && stream.answerUntaken {
+			continue
+		}
 		if stream.isComplete {
-			stream.grpcReq.Timestamp = stream.startTime
-			stream.grpcResp.Timestamp = stream.endTime
 			http2Stream := &HTTP2Stream{
 				ID:            id,
-				GRPCReq:       stream.grpcReq,
-				GRPCResp:      stream.grpcResp,
 				RequestPaused: stream.startPaused,
+				ReqTime:       stream.startTime,
+				RespTime:      stream.endTime,
+			}
+			if isGRPCCall(stream.grpcReq, stream.grpcResp) {
+				stream.grpcReq.Timestamp = stream.startTime
+				stream.grpcResp.Timestamp = stream.endTime
+				// Its messages, from each side's bytes, inflated with the
+				// side's grpc-encoding when compressed; a side with none (an
+				// error answer's) keeps no body.
+				// Every message of a side, in wire order: a streaming
+				// call's are all its test (Body, then AdditionalMessages).
+				if len(stream.reqRaw) > 0 {
+					msgs, err := ingressMessages(stream.reqRaw, stream.grpcReq.Headers.OrdinaryHeaders["grpc-encoding"])
+					if len(msgs) > 0 {
+						stream.grpcReq.SetMessages(msgs)
+					}
+					if err != nil {
+						http2Stream.MessageErr = fmt.Errorf("request: %w", err)
+					}
+				}
+				if len(stream.respRaw) > 0 {
+					msgs, err := ingressMessages(stream.respRaw, stream.grpcResp.Headers.OrdinaryHeaders["grpc-encoding"])
+					if len(msgs) > 0 {
+						stream.grpcResp.SetMessages(msgs)
+					}
+					if err != nil && http2Stream.MessageErr == nil {
+						http2Stream.MessageErr = fmt.Errorf("response: %w", err)
+					}
+				}
+				stream.reqRaw, stream.respRaw = nil, nil
+				http2Stream.GRPCReq, http2Stream.GRPCResp = stream.grpcReq, stream.grpcResp
+			} else {
+				http2Stream.HTTPReq, http2Stream.HTTPResp = streamAsHTTP(stream)
 			}
 			completed = append(completed, http2Stream)
 		}
 	}
 
 	return completed
+}
+
+// noteAnswerLocked lists s with its answer's headers (TakeAnswered) once
+// both its request's and its answer's headers are read, in whichever order
+// the two directions' parsers read them, when it is an HTTP request (not a
+// gRPC call): whether the answer is recorded is known then, at its headers
+// (a stream, a static asset), as on the HTTP/1.x path. Caller holds mutex.
+func (sm *DefaultStreamManager) noteAnswerLocked(s *HTTP2StreamState) {
+	if s.answerNoted || !s.reqHeadersReceived || !s.respHeadersReceived || isGRPCCall(s.grpcReq, s.grpcResp) {
+		return
+	}
+	s.answerNoted, s.answerUntaken = true, true
+	req, resp := streamAsHTTP(s)
+	sm.answered = append(sm.answered, &HTTP2Stream{ID: s.ID, HTTPReq: req, HTTPResp: resp, RequestPaused: s.startPaused, ReqTime: s.startTime})
+}
+
+// TakeAnswered returns the HTTP requests whose answer's headers have come
+// since it was last called, each with its request's headers and its
+// answer's (no bodies), and forgets them. A stream is not handed on
+// complete (GetCompleteStreams) until it has been taken here, so its
+// answer is decided first (Drop).
+func (sm *DefaultStreamManager) TakeAnswered() []*HTTP2Stream {
+	sm.mutex.Lock()
+	defer sm.mutex.Unlock()
+	a := sm.answered
+	sm.answered = nil
+	for _, st := range a {
+		if s := sm.streams[st.ID]; s != nil {
+			s.answerUntaken = false
+		}
+	}
+	return a
+}
+
+// Drop says stream id's answer is not recorded (a stream, a static asset
+// left out): what it holds of its bodies goes, it keeps none of the bytes
+// still to come however long it lasts, and it is forgotten once complete,
+// with no call built of it.
+func (sm *DefaultStreamManager) Drop(streamID uint32) {
+	sm.mutex.Lock()
+	defer sm.mutex.Unlock()
+	s := sm.streams[streamID]
+	if s == nil {
+		return
+	}
+	s.dropped = true
+	s.reqDataFrames, s.respDataFrames, s.reqRaw, s.respRaw = nil, nil, nil, nil
+	if s.isComplete {
+		delete(sm.streams, streamID)
+	}
 }
 
 // ResetStream forgets a stream that either side reset (RST_STREAM) before it
@@ -533,7 +684,9 @@ func (sm *DefaultStreamManager) CleanupStream(streamID uint32) {
 	delete(sm.streams, streamID)
 }
 
-// processCompleteMessage assembles DATA frames for the given side and parses gRPC payload
+// processCompleteMessage assembles the DATA frames of the given side, once it
+// has ended, into its bytes; GetCompleteStreams reads them as what the stream
+// is.
 func (sm *DefaultStreamManager) processCompleteMessage(s *HTTP2StreamState, isOutgoing bool) error {
 	if isOutgoing {
 		if s.grpcResp == nil {
@@ -544,22 +697,20 @@ func (sm *DefaultStreamManager) processCompleteMessage(s *HTTP2StreamState, isOu
 			// Leave grpcResp.Body as zero value so the stream is still marked complete.
 			return nil
 		}
-		data := bytes.Join(s.respDataFrames, nil)
+		s.respRaw = bytes.Join(s.respDataFrames, nil)
 		s.respDataFrames = nil
-		s.grpcResp.Body = CreateLengthPrefixedMessageFromPayload(data)
 		return nil
 
 	} else {
 		if len(s.reqDataFrames) == 0 {
 			return nil
 		}
-		data := bytes.Join(s.reqDataFrames, nil)
+		s.reqRaw = bytes.Join(s.reqDataFrames, nil)
 		s.reqDataFrames = nil
 
 		if s.grpcReq == nil {
 			s.grpcReq = &models.GrpcReq{}
 		}
-		s.grpcReq.Body = CreateLengthPrefixedMessageFromPayload(data)
 		return nil
 	}
 }
@@ -571,8 +722,13 @@ func (sm *DefaultStreamManager) checkStreamCompletion(streamID uint32) {
 		// Request considered "done" once END_STREAM seen on request side and headers received.
 		reqDone := s.reqHeadersReceived && s.reqEndStreamReceived
 
-		// Response considered "done" once headers + trailers received and END_STREAM on response.
-		respDone := s.respHeadersReceived && s.respTrailersReceived && s.respEndStreamReceived
+		// Response considered "done" once headers + trailers received and
+		// END_STREAM on response. An HTTP response sent over HTTP/2 has no
+		// trailers unless it says so: it is done at its END_STREAM. Waiting
+		// for trailers, it was never complete and never recorded, and was
+		// held until its connection closed.
+		respDone := s.respHeadersReceived && s.respEndStreamReceived &&
+			(s.respTrailersReceived || (reqDone && !isGRPCCall(s.grpcReq, s.grpcResp)))
 
 		if reqDone && respDone {
 			sm.logger.Debug("Stream completed", zap.Any("stream", s))
@@ -581,19 +737,172 @@ func (sm *DefaultStreamManager) checkStreamCompletion(streamID uint32) {
 	}
 }
 
-// ProcessHeaders converts HPACK header fields to a map
+// isGRPCCall reports whether a stream is a gRPC call: its request's
+// content-type is application/grpc (alone or with a suffix: +proto, +json),
+// or its answer is gRPC's, with a grpc-status or a gRPC content-type, which
+// no HTTP answer carries. A client that left the request's content-type out
+// and was answered in gRPC made a gRPC call.
+func isGRPCCall(req *models.GrpcReq, resp *models.GrpcResp) bool {
+	isGRPCType := func(h map[string]string) bool {
+		return strings.HasPrefix(strings.ToLower(strings.TrimSpace(h["content-type"])), "application/grpc")
+	}
+	if req != nil && isGRPCType(req.Headers.OrdinaryHeaders) {
+		return true
+	}
+	if resp == nil {
+		return false
+	}
+	for _, h := range []map[string]string{resp.Headers.OrdinaryHeaders, resp.Trailers.OrdinaryHeaders} {
+		if _, ok := h["grpc-status"]; ok || isGRPCType(h) {
+			return true
+		}
+	}
+	return false
+}
+
+// streamAsHTTP is a stream that is not a gRPC call as the HTTP request and
+// response it is, as http.ReadRequest / ReadResponse would give them on the
+// HTTP/1.x path: its pseudo-headers as the method, path, host and status,
+// its other header fields as headers (every value of a repeated name), the
+// response's trailers as its Trailer, and its DATA bytes as the bodies, as
+// sent.
+func streamAsHTTP(s *HTTP2StreamState) (*http.Request, *http.Response) {
+	var reqHdrs, respHdrs models.GrpcHeaders
+	if s.grpcReq != nil {
+		reqHdrs = s.grpcReq.Headers
+	}
+	if s.grpcResp != nil {
+		respHdrs = s.grpcResp.Headers
+	}
+	ph := reqHdrs.PseudoHeaders
+	method := ph[":method"]
+	if method == "" {
+		method = http.MethodGet
+	}
+	path := ph[":path"]
+	u, err := url.ParseRequestURI(path)
+	if err != nil {
+		u = &url.URL{Path: path}
+	}
+	reqHeader := fieldsHeader(s.reqFields)
+	host := ph[":authority"]
+	if host == "" {
+		host = reqHeader.Get("Host")
+	}
+	// As http.ReadRequest: the host is the request's Host, not a header.
+	reqHeader.Del("Host")
+	req := &http.Request{
+		Method:        method,
+		URL:           u,
+		Proto:         "HTTP/2.0",
+		ProtoMajor:    2,
+		Header:        reqHeader,
+		Host:          host,
+		RequestURI:    path,
+		Body:          io.NopCloser(bytes.NewReader(s.reqRaw)),
+		ContentLength: int64(len(s.reqRaw)),
+	}
+	status, _ := strconv.Atoi(respHdrs.PseudoHeaders[":status"])
+	var trailer http.Header
+	// Trailers of their own only: a response that is one header block has
+	// none, though it is kept as its trailers too (endHeaderBlock).
+	if len(s.trailerFields) > 0 {
+		trailer = fieldsHeader(s.trailerFields)
+	}
+	resp := &http.Response{
+		Status:        strings.TrimSpace(fmt.Sprintf("%d %s", status, http.StatusText(status))),
+		StatusCode:    status,
+		Proto:         "HTTP/2.0",
+		ProtoMajor:    2,
+		Header:        fieldsHeader(s.respFields),
+		Trailer:       trailer,
+		Body:          io.NopCloser(bytes.NewReader(s.respRaw)),
+		ContentLength: int64(len(s.respRaw)),
+		Request:       req,
+	}
+	return req, resp
+}
+
+// fieldsHeader is a header block's fields as an http.Header, every value of
+// a repeated name kept, pseudo-headers left out. A request's cookie, which
+// an HTTP/2 client may split into a field per cookie, is joined back into
+// one value with "; " (RFC 9113 §8.2.3), as the HTTP/1.x request it stands
+// for carries it: kept as several values, they were recorded joined with
+// "," and replayed as one cookie.
+func fieldsHeader(fields []hpack.HeaderField) http.Header {
+	h := http.Header{}
+	var cookies []string
+	for _, f := range fields {
+		switch {
+		case strings.HasPrefix(f.Name, ":"):
+		case f.Name == "cookie":
+			cookies = append(cookies, f.Value)
+		default:
+			h.Add(f.Name, f.Value)
+		}
+	}
+	if len(cookies) > 0 {
+		h.Set("Cookie", strings.Join(cookies, "; "))
+	}
+	return h
+}
+
+// normalizeCapturedGRPCHeaderValue converts C-core gRPC true-binary "-bin"
+// header values (proposal G1: a leading NUL byte followed by raw binary bytes)
+// into unpadded base64 at capture time so every recorded "-bin" header is valid
+// UTF-8 and survives JSON/YAML transport without losing non-UTF-8 octets to
+// U+FFFD replacement characters.
+func normalizeCapturedGRPCHeaderValue(name, value string) string {
+	if strings.HasSuffix(strings.ToLower(name), "-bin") && strings.HasPrefix(value, "\x00") {
+		return base64.RawStdEncoding.EncodeToString([]byte(value[1:]))
+	}
+	return value
+}
+
+// ProcessHeaders converts HPACK header fields to a map. A name the block
+// carries more than once keeps every value in wire order: split "cookie"
+// fields are joined with "; " (RFC 9113 §8.2.3), and all other repeated
+// metadata names are joined with ", ", as a gRPC client reads them (grpc-go
+// appends one value per field) and as keploy's replay client joins them
+// (grpcHeadersOf). Repeated values are collected in a slice and joined once so
+// many repeats stay O(N) instead of quadratic.
 func ProcessHeaders(fields []hpack.HeaderField) *models.GrpcHeaders {
 	headers := &models.GrpcHeaders{
 		PseudoHeaders:   make(map[string]string),
 		OrdinaryHeaders: make(map[string]string),
 	}
 
+	var multi map[string][]string
 	for _, field := range fields {
 		if len(field.Name) > 0 && field.Name[0] == ':' {
 			headers.PseudoHeaders[field.Name] = field.Value
-		} else {
-			headers.OrdinaryHeaders[field.Name] = field.Value
+			continue
 		}
+		val := normalizeCapturedGRPCHeaderValue(field.Name, field.Value)
+		if multi != nil {
+			if vals, ok := multi[field.Name]; ok {
+				multi[field.Name] = append(vals, val)
+				continue
+			}
+		}
+		if prev, ok := headers.OrdinaryHeaders[field.Name]; ok {
+			if multi == nil {
+				multi = make(map[string][]string)
+			}
+			multi[field.Name] = []string{prev, val}
+			continue
+		}
+		headers.OrdinaryHeaders[field.Name] = val
+	}
+	for name, vals := range multi {
+		sep := ", "
+		if strings.EqualFold(name, "cookie") && headers.PseudoHeaders[":method"] != "" {
+			// A request's only (its block carries :method): an answer's
+			// values are joined with ", ", as the replay client joins the
+			// answer it reads (metadataValue).
+			sep = "; "
+		}
+		headers.OrdinaryHeaders[name] = strings.Join(vals, sep)
 	}
 
 	return headers
@@ -767,6 +1076,86 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 		}
 	}()
 
+	// A call recorded over TLS (:scheme https) is replayed over TLS, as an
+	// HTTP test case whose URL is https:// is (SimulateHTTP): the app on its
+	// port serves TLS only. The handshake is keploy's own, on the connection
+	// it dialed, so what follows reads the app's HTTP/2 frames, not its
+	// ciphertext (pingWatch, answerWatch). The certificate is verified, as an
+	// HTTP replay's is: against the system's roots, or the replay's own TLS
+	// configuration when it has one (SimulationConfig.TLSConfig, a cluster
+	// replay's pinned certificate).
+	//
+	// :scheme is what the app's client said, and a client behind a TLS
+	// terminator (a load balancer's TLS listener, a gateway) says https while
+	// the app itself serves cleartext: an answer that is not TLS at all (the
+	// first record is no TLS handshake, and no TLS record was seen first) when
+	// the dialed peer is loopback, the target host equals
+	// SimulationConfig.CleartextGRPCFallbackHost, or the dialed host:port
+	// equals SimulationConfig.CleartextGRPCFallbackTarget, or a loopback
+	// connection closed/reset before any TLS record by an app confirmed to
+	// speak cleartext HTTP/2 (as happens on Windows when a cleartext gRPC
+	// server's TCP RST overtakes its initial SETTINGS frame, or on a loopback
+	// h2c server that rejects a bad preface before writing SETTINGS), is such
+	// an app, and the call is sent to that same peer address again in
+	// cleartext, on a new connection, as recorded. Neither fallback runs for a
+	// peer address whose TLS handshake already succeeded in this run
+	// (TLSVerifiedAddrs), and a dropped handshake on a non-loopback peer is
+	// never downgraded to cleartext. The handshake is bounded as the call is
+	// (APITimeout, else defaultGrpcCallTimeout): an app that accepts and then
+	// says nothing cannot hang the test set.
+	if strings.EqualFold(grpcReq.Headers.PseudoHeaders[":scheme"], "https") {
+		hsTimeout := time.Duration(cfg.APITimeout) * time.Second
+		if hsTimeout <= 0 {
+			hsTimeout = defaultGrpcCallTimeout
+		}
+		hsCtx, cancelHS := context.WithTimeout(ctx, hsTimeout)
+		peek := &tlsPeekConn{Conn: conn}
+		tlsConn, err := grpcTLSHandshake(hsCtx, peek, recorded, cfg.TLSConfig, cfg.PeerOwnerChecker, cfg.TLSVerifiedAddrs)
+		var notTLS tls.RecordHeaderError
+		cleartext := false
+		cleartextByDrop := false
+		redialAddr := authority
+		switch {
+		case err == nil:
+			conn = tlsConn
+		case errors.As(err, &notTLS) && !peek.sawTLSRecord() && allowCleartextGRPCFallback(conn, authority, cfg):
+			cleartext = true
+			if addr := conn.RemoteAddr(); addr != nil {
+				redialAddr = addr.String()
+			}
+		case !peek.sawTLSRecord() && isTLSHandshakeDropWithoutTLS(err) && isLoopbackPeer(conn) && !cfg.TLSVerifiedAddrs.Has(conn.RemoteAddr().String()) && isCleartextHTTP2Server(hsCtx, conn.RemoteAddr().String()):
+			cleartext = true
+			cleartextByDrop = true
+			redialAddr = conn.RemoteAddr().String()
+		default:
+			cancelHS()
+			peerAddr := ""
+			if addr := conn.RemoteAddr(); addr != nil {
+				peerAddr = addr.String()
+			}
+			if errors.As(err, &notTLS) && !peek.sawTLSRecord() && !cfg.TLSVerifiedAddrs.Has(peerAddr) {
+				return nil, fmt.Errorf("TLS handshake with the app for a call recorded over TLS: the server did not answer with TLS; to replay this gRPC test over plain HTTP/2 use --base-path http://%s when the app is already running (keploy then starts no app and mocks no call), or reach the app at localhost when keploy starts it: %w", formatDialedHostPort(authority), err)
+			}
+			return nil, fmt.Errorf("TLS handshake with the app for a call recorded over TLS: %w", err)
+		}
+		cancelHS()
+		if cleartext {
+			if cleartextByDrop {
+				logger.Debug("the loopback app dropped the TLS handshake and answered a cleartext HTTP/2 probe; replaying in cleartext",
+					zap.String("testcase", tc.Name))
+			} else {
+				logger.Debug("the app answered a call recorded with :scheme https in cleartext: its TLS ends before it; replaying in cleartext",
+					zap.String("testcase", tc.Name))
+			}
+			_ = conn.Close()
+			redialed, dialErr := dialTCPWithConnRefusedRetry(ctx, logger, redialAddr, cfg.AppPortReachability, tc.AppPort)
+			if dialErr != nil {
+				return nil, fmt.Errorf("failed to dial %s for cleartext fallback after TLS handshake error (%w): %w", redialAddr, err, dialErr)
+			}
+			conn = redialed
+		}
+	}
+
 	// Create gRPC client connection using the TCP connection. Under the
 	// proven switch the app's frames are watched (pingWatch): a stream it
 	// keeps open past its recording ends on its keepalives (row W1).
@@ -780,6 +1169,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	answer := newAnswerWatch(ctx, cfg)
 	defer answer.stop()
 	defer answer.waiting()()
+	ctx = answer.bind(ctx)
 	answer.closeOnCut(conn)
 	if provenswitch.On() {
 		pings = newPingWatch(conn)
@@ -804,15 +1194,8 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 		}
 	}()
 
-	// Prepare metadata from ordinary headers (excluding pseudo headers)
-	md := metadata.New(nil)
-	for k, v := range grpcReq.Headers.OrdinaryHeaders {
-		// Skip pseudo-headers and certain internal headers
-		if strings.HasPrefix(k, ":") {
-			continue
-		}
-		md[k] = []string{v}
-	}
+	// Prepare metadata from ordinary headers (excluding pseudo headers).
+	md := outgoingGRPCMetadata(grpcReq.Headers.OrdinaryHeaders)
 
 	// Bound the whole call, because the drain below is now a loop.
 	//
@@ -874,6 +1257,15 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	reqMsgs := grpcReq.AllMessages()
 	if answer != nil {
 		answer.describe(path, grpcRequestSize(reqMsgs))
+	}
+
+	if cfg.OnGotConn != nil {
+		resume := holdAnswerStall(ctx)
+		err := cfg.OnGotConn(ctx)
+		resume()
+		if err != nil {
+			return nil, WrapSendAborted(err)
+		}
 	}
 
 	// Create a new stream
@@ -1071,7 +1463,7 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 
 	// Convert trailers
 	for k, v := range trailers {
-		val := strings.Join(v, ", ")
+		val := metadataValue(k, v)
 		if strings.HasPrefix(k, ":") {
 			grpcResp.Trailers.PseudoHeaders[k] = val
 		} else {
@@ -1121,13 +1513,342 @@ func SimulateGRPC(ctx context.Context, tc *models.TestCase, testSetID string, lo
 	return grpcResp, nil
 }
 
+// grpcTLSHandshake is conn with keploy's TLS client handshake done on it, for
+// a call recorded over TLS. The server name is the host the call was
+// recorded to (its :authority), not the address the replay dialed, which a
+// port mapping or a host override may have made another: the certificate
+// names the service, not where keploy reaches it. HTTP/2 is asked for by
+// ALPN, as a gRPC client asks. base, when set, is the replay's TLS
+// configuration (its roots, a pinned certificate); its server name, when it
+// has one, stands. When base is nil, checker (if set) may authorize automatic
+// trust of an OS-verified launched-app peer. The peer's address goes into
+// verified as soon as the handshake has succeeded, the protocol it then
+// negotiated aside.
+func grpcTLSHandshake(ctx context.Context, conn net.Conn, recordedAuthority string, base *tls.Config, checker ReplayPeerOwnerChecker, verified *TLSVerifiedAddrSet) (net.Conn, error) {
+	tlsConn, err := handshakeReplayTLS(ctx, conn, replayTLSServerName(recordedAuthority), []string{"h2"}, base, checker)
+	if err != nil {
+		return nil, err
+	}
+	if addr := conn.RemoteAddr(); addr != nil {
+		verified.Mark(addr.String())
+	}
+	if p := tlsConn.ConnectionState().NegotiatedProtocol; p != "" && p != "h2" {
+		_ = tlsConn.Close()
+		return nil, fmt.Errorf("the app negotiated %q, not HTTP/2", p)
+	}
+	return tlsConn, nil
+}
+
+// TLSVerifiedAddrSet records dialed peer addresses (conn.RemoteAddr().String())
+// whose TLS handshake succeeded during a replay run so later calls to the same
+// address never fall back to cleartext. Nil receivers are safe no-ops.
+type TLSVerifiedAddrSet struct {
+	mu    sync.Mutex
+	addrs map[string]struct{}
+}
+
+// NewTLSVerifiedAddrSet creates an empty per-run TLS-verified address set.
+func NewTLSVerifiedAddrSet() *TLSVerifiedAddrSet {
+	return &TLSVerifiedAddrSet{addrs: make(map[string]struct{})}
+}
+
+// Mark records addr as having completed a verified TLS handshake in this run.
+func (s *TLSVerifiedAddrSet) Mark(addr string) {
+	if s == nil || addr == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.addrs == nil {
+		s.addrs = make(map[string]struct{})
+	}
+	s.addrs[addr] = struct{}{}
+	s.mu.Unlock()
+}
+
+// Has reports whether addr has already completed a TLS handshake in this run.
+func (s *TLSVerifiedAddrSet) Has(addr string) bool {
+	if s == nil || addr == "" {
+		return false
+	}
+	s.mu.Lock()
+	_, ok := s.addrs[addr]
+	s.mu.Unlock()
+	return ok
+}
+
+// isLoopbackPeer reports whether conn's dialed peer is on this machine's
+// loopback interface so any cleartext probe or fallback stays off the network.
+func isLoopbackPeer(conn net.Conn) bool {
+	if conn == nil {
+		return false
+	}
+	a, ok := conn.RemoteAddr().(*net.TCPAddr)
+	return ok && a.IP.IsLoopback()
+}
+
+// normalizeFallbackHost canonicalizes a bare hostname or IP literal (without
+// port) for exact comparison against SimulationConfig.CleartextGRPCFallbackHost.
+func normalizeFallbackHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	if len(h) >= 2 && h[0] == '[' && h[len(h)-1] == ']' {
+		h = h[1 : len(h)-1]
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.String()
+	}
+	return strings.ToLower(strings.TrimSuffix(h, "."))
+}
+
+// matchesCleartextFallbackHost reports whether authority's host component
+// equals allowedHost (a caller-chosen hostname or IP literal without port).
+func matchesCleartextFallbackHost(authority, allowedHost string) bool {
+	allowed := normalizeFallbackHost(allowedHost)
+	if allowed == "" {
+		return false
+	}
+	targetHost := authority
+	if h, _, err := net.SplitHostPort(authority); err == nil {
+		targetHost = h
+	}
+	target := normalizeFallbackHost(targetHost)
+	return target != "" && target == allowed
+}
+
+// matchesCleartextFallbackTarget reports whether authority's host and port
+// both equal allowedTarget (an exact host:port opted in via --base-path
+// http://host[:port]). Both inputs must carry a valid non-zero port.
+func matchesCleartextFallbackTarget(authority, allowedTarget string) bool {
+	allowedTarget = strings.TrimSpace(allowedTarget)
+	if allowedTarget == "" {
+		return false
+	}
+	allowedHostRaw, allowedPortRaw, err := net.SplitHostPort(allowedTarget)
+	if err != nil {
+		return false
+	}
+	targetHostRaw, targetPortRaw, err := net.SplitHostPort(strings.TrimSpace(authority))
+	if err != nil {
+		return false
+	}
+	allowedPort, err := strconv.ParseUint(allowedPortRaw, 10, 16)
+	if err != nil || allowedPort == 0 {
+		return false
+	}
+	targetPort, err := strconv.ParseUint(targetPortRaw, 10, 16)
+	if err != nil || targetPort == 0 || targetPort != allowedPort {
+		return false
+	}
+	allowedHost := normalizeFallbackHost(allowedHostRaw)
+	targetHost := normalizeFallbackHost(targetHostRaw)
+	return allowedHost != "" && targetHost == allowedHost
+}
+
+// formatDialedHostPort returns authority formatted cleanly as host:port (with
+// brackets around IPv6 literals) for actionable user-facing messages.
+func formatDialedHostPort(authority string) string {
+	if h, p, err := net.SplitHostPort(authority); err == nil {
+		return net.JoinHostPort(h, p)
+	}
+	return authority
+}
+
+// allowCleartextGRPCFallback reports whether SimulateGRPC may replay a :scheme
+// https call in cleartext after receiving a non-TLS answer from conn.
+func allowCleartextGRPCFallback(conn net.Conn, authority string, cfg SimulationConfig) bool {
+	if conn == nil {
+		return false
+	}
+	addr := conn.RemoteAddr()
+	if addr == nil {
+		return false
+	}
+	if cfg.TLSVerifiedAddrs.Has(addr.String()) {
+		return false
+	}
+	return isLoopbackPeer(conn) ||
+		matchesCleartextFallbackHost(authority, cfg.CleartextGRPCFallbackHost) ||
+		matchesCleartextFallbackTarget(authority, cfg.CleartextGRPCFallbackTarget)
+}
+
+// tlsPeekConn wraps a net.Conn during a TLS client handshake and remembers the
+// first two bytes read from the peer so SimulateGRPC can tell whether the peer
+// ever started a TLS record before closing or resetting the connection.
+type tlsPeekConn struct {
+	net.Conn
+	head    [2]byte
+	headLen int
+}
+
+func (c *tlsPeekConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.headLen < len(c.head) {
+		c.headLen += copy(c.head[c.headLen:], p[:n])
+	}
+	return n, err
+}
+
+// sawTLSRecord reports whether the first two bytes read from the peer match a
+// TLS record header (content type 0x14..0x17, legacy protocol major version
+// 0x03). An initial HTTP/2 frame begins with its 24-bit length (0x00 for any
+// default-sized SETTINGS frame), never 0x14..0x17.
+func (c *tlsPeekConn) sawTLSRecord() bool {
+	return c.headLen >= 2 && c.head[0] >= 0x14 && c.head[0] <= 0x17 && c.head[1] == 0x03
+}
+
+// isTLSHandshakeDropWithoutTLS reports whether err is a peer close, reset, or
+// broken pipe during the TLS handshake (never a certificate error, TLS alert,
+// or timeout). A cleartext HTTP/2 (gRPC) server that reads only the 24-byte
+// client preface from a TLS ClientHello and closes the socket with unread
+// ClientHello bytes remaining emits a TCP RST (WSAECONNRESET on Windows,
+// ECONNRESET on Linux) or EOF; on Windows Winsock discards queued receive
+// bytes when the RST arrives, so crypto/tls surfaces wsarecv / WSAECONNRESET
+// instead of tls.RecordHeaderError.
+func isTLSHandshakeDropWithoutTLS(err error) bool {
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		neterr.IsPeerReset(err) ||
+		neterr.IsBrokenPipe(err)
+}
+
+// http2ClientPrefaceWithSettings is the RFC 9113 §3.4 HTTP/2 client connection
+// preface followed by an empty client SETTINGS frame.
+var http2ClientPrefaceWithSettings = []byte(HTTP2Preface + "\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+
+// isCleartextHTTP2Server probes whether authority speaks cleartext HTTP/2
+// (h2c) by sending only the HTTP/2 connection preface and an empty SETTINGS
+// frame (no RPC headers or payload) and verifying that the server's first
+// 9-byte frame header is a valid non-ACK SETTINGS frame on stream 0
+// (RFC 9113 §3.4, §6.5).
+func isCleartextHTTP2Server(ctx context.Context, authority string) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	c, err := (&net.Dialer{}).DialContext(ctx, "tcp", authority)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = c.Close() }()
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = c.SetDeadline(deadline)
+	}
+	if _, err := c.Write(http2ClientPrefaceWithSettings); err != nil {
+		return false
+	}
+	var hdr [9]byte
+	if _, err := io.ReadFull(c, hdr[:]); err != nil {
+		return false
+	}
+	return isHTTP2ServerPrefaceHeader(hdr)
+}
+
+// isHTTP2ServerPrefaceHeader reports whether hdr is the 9-byte frame header of
+// an RFC 9113 §3.4 server connection preface: a non-ACK SETTINGS frame (type
+// 0x04, ACK flag 0x01 clear) on stream 0 whose payload length is a multiple of
+// 6 octets and within DefaultMaxFrameSize (RFC 9113 §6.5).
+func isHTTP2ServerPrefaceHeader(hdr [9]byte) bool {
+	length := int(hdr[0])<<16 | int(hdr[1])<<8 | int(hdr[2])
+	frameType := hdr[3]
+	flags := hdr[4]
+	streamID := binary.BigEndian.Uint32(hdr[5:9]) & 0x7fffffff
+	return frameType == byte(http2.FrameSettings) &&
+		(flags&byte(http2.FlagSettingsAck)) == 0 &&
+		streamID == 0 &&
+		length%6 == 0 &&
+		length <= DefaultMaxFrameSize
+}
+
+// outgoingGRPCMetadata converts recorded HTTP/2 ordinary headers into grpc-go
+// outgoing metadata.
+//
+// Two wire-vs-client rules apply:
+//   - grpc-accept-encoding is dropped because the codecs the recording's client
+//     could read are not the replay client's (forwarding deflate caused the app
+//     to compress its answer with a codec the replay cannot read).
+//   - "-bin" headers are stored as their HTTP/2 wire base64 values (joined with
+//     ", " by ProcessHeaders when repeated), whereas grpc-go expects raw binary
+//     bytes in metadata.MD and base64-encodes them itself on the wire. Without
+//     decoding here, every "-bin" header (such as grpc-trace-bin or custom
+//     binary metadata) is base64-encoded a second time on replay.
+func outgoingGRPCMetadata(ordinary map[string]string) metadata.MD {
+	md := metadata.New(nil)
+	for k, v := range ordinary {
+		if strings.HasPrefix(k, ":") {
+			continue
+		}
+		if strings.EqualFold(k, "grpc-accept-encoding") {
+			continue
+		}
+		key := strings.ToLower(k)
+		if strings.HasSuffix(key, "-bin") {
+			md.Append(key, decodeWireBinMetadata(v)...)
+			continue
+		}
+		md.Append(key, v)
+	}
+	return md
+}
+
+func decodeWireBinMetadata(v string) []string {
+	if v == "" {
+		return []string{""}
+	}
+	// C-core gRPC true-binary "-bin" values (proposal G1: leading NUL byte +
+	// raw bytes) saved in an older local YAML recording whose bytes were not
+	// normalized at capture time. Strip the NUL prefix directly instead of
+	// attempting base64 decoding (which would mis-decode valid ASCII like
+	// "abcd" or split raw bytes that contain commas).
+	if strings.HasPrefix(v, "\x00") {
+		return strings.Split(v[1:], ", \x00")
+	}
+	parts := strings.Split(v, ",")
+	decoded := make([]string, 0, len(parts))
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		var (
+			b   []byte
+			err error
+		)
+		if strings.Contains(token, "=") {
+			b, err = base64.StdEncoding.DecodeString(token)
+		} else {
+			b, err = base64.RawStdEncoding.DecodeString(token)
+		}
+		if err != nil {
+			// Fall back to raw bytes for non-base64 legacy/hand-crafted fixtures.
+			return []string{v}
+		}
+		decoded = append(decoded, string(b))
+	}
+	return decoded
+}
+
+// metadataValue is one metadata name's values as a GrpcResp holds them, in
+// the form a recording holds them (pkg.ProcessHeaders, off the wire): joined
+// with ", " in the order sent. A binary value ("-bin") is written as the wire
+// carries it, base64 (unpadded, as grpc-go sends it): grpc-go hands its
+// caller the decoded bytes, which may hold ", " themselves (a google.rpc.Status
+// in grpc-status-details-bin whose message does), and joined raw they could
+// not be told apart again.
+func metadataValue(name string, vals []string) string {
+	if !strings.HasSuffix(name, "-bin") {
+		return strings.Join(vals, ", ")
+	}
+	enc := make([]string, len(vals))
+	for i, v := range vals {
+		enc[i] = base64.RawStdEncoding.EncodeToString([]byte(v))
+	}
+	return strings.Join(enc, ", ")
+}
+
 // grpcHeadersOf is the response headers respHeaders as a GrpcResp holds them:
 // with :status 200 and content-type application/grpc when the app sent none
 // (the gRPC client hides :status; a successful call's is always 200).
 func grpcHeadersOf(respHeaders metadata.MD) models.GrpcHeaders {
 	h := models.GrpcHeaders{PseudoHeaders: make(map[string]string), OrdinaryHeaders: make(map[string]string)}
 	for k, v := range respHeaders {
-		val := strings.Join(v, ", ")
+		val := metadataValue(k, v)
 		if strings.HasPrefix(k, ":") {
 			h.PseudoHeaders[k] = val
 		} else {
@@ -1245,6 +1966,176 @@ func CreateLengthPrefixedMessageFromPayload(data []byte) models.GrpcLengthPrefix
 	}
 
 	return msg
+}
+
+// ingressMessages is every message a call's side carries, in wire order,
+// from its bytes (length-prefixed: a DATA frame may hold several messages, or
+// part of one). An uncompressed message is read as
+// CreateLengthPrefixedMessageFromPayload reads it, so a unary call is
+// recorded exactly as it always was; a compressed one is inflated with the
+// side's grpc-encoding and kept uncompressed (inflatedGrpcMessage). The
+// side's messages together, compressed ones as they inflate, come to at most
+// MaxGrpcInflateBytes: past it is ErrDecompressedTooLarge, with the messages
+// before it (a stream of many small messages is bounded as one large one
+// is). A compressed message cut short, or one that does not inflate, is
+// ErrUndecodableGrpcMessage, with the messages before it; an uncompressed
+// one cut short is kept as the bytes that came, as it always was. Bytes too
+// few for a prefix (1 to 4) are kept as the side's one message when they
+// are all it carries, as they always were, and dropped after a message: a
+// fragment no message prefix covers is no message of the call.
+func ingressMessages(raw []byte, encoding string) ([]models.GrpcLengthPrefixedMessage, error) {
+	var msgs []models.GrpcLengthPrefixedMessage
+	left := int64(MaxGrpcInflateBytes)
+	for off := 0; off < len(raw); {
+		rest := raw[off:]
+		if len(rest) < 5 && off > 0 {
+			break
+		}
+		end := len(rest)
+		if len(rest) >= 5 {
+			if e := 5 + int(binary.BigEndian.Uint32(rest[1:5])); e >= 5 && e <= len(rest) {
+				end = e
+			} else if rest[0] != 0 {
+				return msgs, fmt.Errorf("%w: cut short", ErrUndecodableGrpcMessage)
+			}
+		}
+		if len(rest) < 5 || rest[0] == 0 {
+			// Uncompressed (or too short for a prefix): as it always was.
+			if n := int64(max(end-5, 0)); n > left {
+				return msgs, fmt.Errorf("gRPC messages come to more than %d bytes: %w", MaxGrpcInflateBytes, ErrDecompressedTooLarge)
+			} else {
+				left -= n
+			}
+			msgs = append(msgs, CreateLengthPrefixedMessageFromPayload(rest[:end]))
+			off += end
+			continue
+		}
+		msg, err := inflatedGrpcMessage(rest[0], rest[5:end], encoding, left)
+		if err != nil {
+			return msgs, err
+		}
+		left -= int64(msg.MessageLength)
+		msgs = append(msgs, msg)
+		off += end
+	}
+	return msgs, nil
+}
+
+// MaxGrpcInflateBytes bounds what one side of a gRPC call inflates to, all
+// its messages together (SplitGrpcMessages, ingressMessages): the test-case
+// size limit (hooks/conn MaxTestCaseSize, which imports this package), as
+// the HTTP capture bounds a body it decompresses. A call whose messages
+// inflate past it is no test case, as one past it on the wire is not; the
+// bound stops a small compressed message (a zip bomb) from costing more.
+const MaxGrpcInflateBytes = 5 * 1024 * 1024
+
+// ErrUndecodableGrpcMessage reports a compressed gRPC message (compression
+// flag set) that cannot be inflated: its codec is one keploy does not know
+// (snappy, zstd, or identity with the flag set), or it does not inflate (one
+// that inflates past the limit is ErrDecompressedTooLarge, a size skip).
+// Recorded, it would be bytes no app reads as its
+// message: no field view, no decode with a .proto, and a replay that sends it
+// as an uncompressed message. The egress recorder skips such a call
+// (integrations grpcV2 HasUndecodableBody); the ingress does too.
+var ErrUndecodableGrpcMessage = errors.New("grpc: a compressed message cannot be inflated")
+
+// InflateGrpcMessage returns a gRPC message's payload as the app's code sends
+// and reads it: as it is when its compression flag is 0, else inflated with
+// its direction's grpc-encoding: gzip (also when the header is missing:
+// gzip is the codec gRPC mandates, as the egress recorder reads it) or
+// deflate (zlib, or a raw deflate stream). It reads at most limit bytes of
+// the inflated message: one past it is ErrDecompressedTooLarge. Anything
+// else it cannot read is ErrUndecodableGrpcMessage.
+//
+// gRPC compresses each message on its own, with the codec the call names in
+// grpc-encoding (grpc.UseCompressor): it is not the app's data, which a
+// message carries as it is, but how gRPC sends it. Read as protobuf, the
+// compressed bytes were recorded as a protoscope dump of gzip.
+func InflateGrpcMessage(flag byte, payload []byte, encoding string, limit int64) ([]byte, error) {
+	if flag == 0 {
+		return payload, nil
+	}
+	var r io.Reader
+	switch enc := strings.ToLower(strings.TrimSpace(encoding)); enc {
+	case "", "gzip":
+		zr, err := gzip.NewReader(bytes.NewReader(payload))
+		if err != nil {
+			return nil, fmt.Errorf("%w: gzip: %v", ErrUndecodableGrpcMessage, err)
+		}
+		defer func() { _ = zr.Close() }() // Close only repeats an error the read already returned
+		r = zr
+	case "deflate":
+		// HTTP's deflate (RFC 9110) is a zlib stream; some peers send a raw
+		// deflate stream under the name.
+		if zr, err := zlib.NewReader(bytes.NewReader(payload)); err == nil {
+			defer func() { _ = zr.Close() }()
+			r = zr
+		} else {
+			fr := flate.NewReader(bytes.NewReader(payload))
+			defer func() { _ = fr.Close() }()
+			r = fr
+		}
+	default:
+		return nil, fmt.Errorf("%w: grpc-encoding %q is not one keploy inflates", ErrUndecodableGrpcMessage, enc)
+	}
+	out, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %v", ErrUndecodableGrpcMessage, encoding, err)
+	}
+	if int64(len(out)) > limit {
+		return nil, fmt.Errorf("gRPC message inflates past %d bytes: %w", limit, ErrDecompressedTooLarge)
+	}
+	return out, nil
+}
+
+// inflatedGrpcMessage is a gRPC message as recorded: its payload inflated
+// (InflateGrpcMessage), so it is kept as the app's message, uncompressed
+// (CompressionFlag 0, its own length), as the egress recorder keeps one and
+// as replay's gRPC client reads the app's answer.
+func inflatedGrpcMessage(flag byte, payload []byte, encoding string, limit int64) (models.GrpcLengthPrefixedMessage, error) {
+	plain, err := InflateGrpcMessage(flag, payload, encoding, limit)
+	if err != nil {
+		return models.GrpcLengthPrefixedMessage{}, err
+	}
+	if int64(len(plain)) > limit {
+		return models.GrpcLengthPrefixedMessage{}, fmt.Errorf("gRPC message of %d bytes past %d: %w", len(plain), limit, ErrDecompressedTooLarge)
+	}
+	msg := models.GrpcLengthPrefixedMessage{MessageLength: uint32(len(plain))} // #nosec G115 -- bounded by limit
+	if len(plain) > 0 {
+		msg.DecodedData = protoscope.Write(plain, protoscope.WriterOptions{})
+	}
+	return msg, nil
+}
+
+// SplitGrpcMessages is SplitLengthPrefixedMessages for a direction whose
+// grpc-encoding is encoding: each compressed message is inflated, and kept
+// uncompressed (inflatedGrpcMessage). A message that cannot be is
+// ErrUndecodableGrpcMessage, with the messages before it. The direction's
+// messages together, as the app sent them, are at most limit bytes
+// (MaxGrpcInflateBytes): past it is ErrDecompressedTooLarge.
+func SplitGrpcMessages(data []byte, encoding string, limit int64) ([]models.GrpcLengthPrefixedMessage, error) {
+	var msgs []models.GrpcLengthPrefixedMessage
+	left := limit
+	for off := 0; off < len(data); {
+		if len(data)-off < 5 {
+			return msgs, fmt.Errorf("%w: %d trailing byte(s) after %d message(s), too few for a 5-byte prefix",
+				ErrTrailingGrpcBytes, len(data)-off, len(msgs))
+		}
+		length := binary.BigEndian.Uint32(data[off+1 : off+5])
+		end := off + 5 + int(length)
+		if end < off+5 || end > len(data) {
+			return msgs, fmt.Errorf("%w: message %d declares %d bytes but only %d remain",
+				ErrTrailingGrpcBytes, len(msgs), length, len(data)-off-5)
+		}
+		msg, err := inflatedGrpcMessage(data[off], data[off+5:end], encoding, left)
+		if err != nil {
+			return msgs, fmt.Errorf("message %d: %w", len(msgs), err)
+		}
+		left -= int64(msg.MessageLength)
+		msgs = append(msgs, msg)
+		off = end
+	}
+	return msgs, nil
 }
 
 // ErrTrailingGrpcBytes reports that a length-prefixed chain did not consume

@@ -83,7 +83,7 @@ Java
 Docker
 	Alias:
 	alias keploy='sudo docker run --name keploy-ebpf -p 16789:16789 --privileged --pid=host -it -v $(pwd):$(pwd) -w $(pwd) -v /sys/fs/cgroup:/sys/fs/cgroup
-	-v /sys/kernel/debug:/sys/kernel/debug -v /sys/fs/bpf:/sys/fs/bpf -v /var/run/docker.sock:/var/run/docker.sock --rm ghcr.io/keploy/keploy'
+	-v /sys/kernel/debug:/sys/kernel/debug -v /sys/fs/bpf:/sys/fs/bpf -v /sys/fs/bpf:/run/keploy/host-bpffs -v /var/run/docker.sock:/var/run/docker.sock --rm ghcr.io/keploy/keploy'
 
 	Record:
 	keploy record -c "docker run -p 8080:8080 --name <containerName> --network <networkName> <applicationImage>" --buildDelay 60
@@ -514,12 +514,10 @@ func (c *CmdConfigurator) AddFlags(cmd *cobra.Command) error {
 		// proven switch), which the agent does not inherit either.
 		cmd.Flags().Bool(provenswitch.VerifyFlag, false, "Internal: recompute each read of the exact view and fail on any difference (KEPLOY_EXACT_VIEW_VERIFY=1), passed by the keploy client that starts this agent. Not intended to be set by users directly.")
 		_ = cmd.Flags().MarkHidden(provenswitch.VerifyFlag)
-		// Internal orchestrator→agent flag: the run is keploy's own
-		// (KEPLOY_INTERNAL=1, or a CI run of a keploy/ repository), which a
-		// native agent cannot read for itself: sudo drops the environment
-		// (telemetry.AgentArgs). The agent marks its own run from it, so its
-		// telemetry is not counted as a user's.
-		cmd.Flags().Bool(telemetry.AgentFlag, false, "Internal: this run is keploy's own (KEPLOY_INTERNAL), passed by the keploy client that starts this agent. Not intended to be set by users directly.")
+		// Internal orchestrator->agent flag: forwards an explicit
+		// KEPLOY_INTERNAL setting across sudo (telemetry.AgentArgs) so the
+		// native agent emits the same raw keploy_internal_env fact.
+		cmd.Flags().Bool(telemetry.AgentFlag, false, "Internal: forwards explicit KEPLOY_INTERNAL from the keploy client that starts this agent. Not intended to be set by users directly.")
 		_ = cmd.Flags().MarkHidden(telemetry.AgentFlag)
 		// Internal orchestrator→agent flag: the Docker endpoint the client
 		// uses (its DOCKER_HOST), which sudo drops, for naming container
@@ -630,7 +628,7 @@ func (c *CmdConfigurator) AddUncommonFlags(cmd *cobra.Command) {
 		cmd.Flags().Bool("fallBack-on-miss", c.cfg.Test.FallBackOnMiss, "[DEPRECATED] This flag is ignored. Replay is now always deterministic.")
 		_ = cmd.Flags().MarkDeprecated("fallBack-on-miss", "replay is now always deterministic; this flag is ignored")
 		cmd.Flags().String("jacoco-agent-path", c.cfg.Test.JacocoAgentPath, "Only applicable for test coverage for Java projects. You can override the jacoco agent jar by proving its path")
-		cmd.Flags().String("base-path", c.cfg.Test.BasePath, "Custom api basePath/origin to replace the actual basePath/origin in the testcases; App flag is ignored and app will not be started & instrumented when this is set since the application running on a different machine. Write it as an http or https URL with a host (http://staging:8080/api) or as a path prefix (/api). Its host and port are where the HTTP tests are sent, under that host's name (test.host is not used, a test.port still replaces the port); gRPC tests go to that host on the port they were recorded on (or test.grpcPort). No outgoing call is mocked")
+		cmd.Flags().String("base-path", c.cfg.Test.BasePath, "Custom api basePath/origin to replace the actual basePath/origin in the testcases; App flag is ignored and app will not be started & instrumented when this is set since the application running on a different machine. Write it as an http or https URL with a host (http://staging:8080/api) or as a path prefix (/api). Its host and port are where the HTTP tests are sent, under that host's name (test.host is not used, a test.port still replaces the port); gRPC tests go to that host on the port they were recorded on (or test.grpcPort). For gRPC tests recorded over TLS whose app answers without TLS, name the gRPC app's own host and port (http://H:<gRPC port>) and pass --port for the HTTP tests. No outgoing call is mocked")
 		cmd.Flags().Bool("update-template", c.cfg.Test.UpdateTemplate, "[DEPRECATED] This flag is ignored. config.yaml keeps the recorded template values; {{capture ...}} placeholders take each run's values as it goes.")
 		_ = cmd.Flags().MarkDeprecated("update-template", "keploy test no longer writes a run's template values into config.yaml; this flag is ignored")
 		cmd.Flags().Bool("mocking", true, "enable/disable mocking for the testcases")
@@ -1187,6 +1185,10 @@ func refuseEngineCommand(cmd *cobra.Command, command string) error {
 		}
 		return nil
 	}
+	if _, rest, err := utils.LeadingEnvAssignments(command); errors.Is(err, utils.ErrUnsupportedInlineEnvExpansion) && utils.FindDockerCmd(rest) == utils.DockerCompose {
+		utils.SetExitCodeOnce(utils.ExitUnsupportedPlatform)
+		return err
+	}
 	name, ok := engine.Invocation(command)
 	if !ok {
 		return nil
@@ -1462,7 +1464,7 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 				zap.Int("rule", i),
 				zap.String("host", rule.Host),
 				zap.String("problem", problem),
-				zap.String("next_step", "name the call's host as its request does, for example host: auth.example.com or host: auth.example.com:8443, and narrow it with method and pathPrefix"))
+				zap.String("next_step", "name the call's host as its request does, for example host: auth.example.com or host: auth.example.com:8443, and narrow it with method and path or pathPrefix"))
 		}
 	}
 	// A worker-mock rule that does not validate matches nothing. keploy

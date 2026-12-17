@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
@@ -377,11 +378,21 @@ func (v reqView) read(vp varPlace) (held, bool) {
 func (v reqView) leaf(p variables.Place) (held, bool) {
 	switch p.Part {
 	case variables.PartBody:
-		l, ok := variables.JSONLeafAt(v.body, p.Path)
-		if !ok {
-			return held{}, false
+		if variables.IsJSONDoc(v.body) {
+			l, ok := variables.JSONLeafAt(v.body, p.Path)
+			if !ok {
+				return held{}, false
+			}
+			return held{value: l.Value(v.body), kind: l.Kind, raw: l.Raw(v.body), body: true}, true
 		}
-		return held{value: l.Value(v.body), kind: l.Kind, raw: l.Raw(v.body), body: true}, true
+		if ct := v.header.Get("Content-Type"); variables.IsFormMediaType(ct) {
+			val, ok := variables.FormLeafAt(v.body, ct, p.Path)
+			if !ok {
+				return held{}, false
+			}
+			return held{value: val, kind: templates.LeafString}, true
+		}
+		return held{}, false
 	case variables.PartPath:
 		if p.Index >= len(v.segments) {
 			return held{}, false
@@ -444,7 +455,7 @@ func (v reqView) putBackWords(p variables.Place, puts []variables.WordPut) (out 
 		return v, i, j, false
 	}
 	put := held{value: text}
-	if p.Part == variables.PartBody {
+	if p.Part == variables.PartBody && (variables.IsJSONDoc(v.body) || !variables.IsFormMediaType(v.header.Get("Content-Type"))) {
 		raw, ok := variables.SpliceJSONString(cur.raw, text)
 		if !ok {
 			return v, 0, -1, false
@@ -459,6 +470,14 @@ func (v reqView) putBackWords(p variables.Place, puts []variables.WordPut) (out 
 func (v reqView) putBack(p variables.Place, rec held) (reqView, bool) {
 	switch p.Part {
 	case variables.PartBody:
+		if !variables.IsJSONDoc(v.body) && variables.IsFormMediaType(v.header.Get("Content-Type")) {
+			body, ok := variables.SpliceFormAt(v.body, p.Path, rec.value)
+			if !ok {
+				return v, false
+			}
+			v.body = body
+			break
+		}
 		body, ok := variables.SpliceAt(v.body, p.Path, rec.raw)
 		if !ok {
 			return v, false
@@ -487,7 +506,7 @@ func (v reqView) putBack(p variables.Place, rec held) (reqView, bool) {
 }
 
 func (v reqView) asReq(input *req) *req {
-	out := &req{method: v.method, header: v.header, body: []byte(v.body), raw: input.raw, encoded: input.sentBody(), arrived: input.arrived}
+	out := &req{method: v.method, header: v.header, body: []byte(v.body), raw: input.raw, encoded: input.sentBody(), arrived: input.arrived, headerValueOnly: input.headerValueOnly}
 	u := url.URL{}
 	if input.url != nil {
 		u = *input.url
@@ -762,11 +781,10 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 	}
 	for _, d := range decls {
 		for _, vp := range d.requestPlaces() {
-			if o, clock := clockAt[vp.place.String()]; clock {
-				// Two learnings that disagree on what the place holds: a
-				// variable's value, which its recorded value is put back
-				// at, and a read of the clock, which is checked as it
-				// came. keploy cannot hold one value to both.
+			o, clock := clockAt[vp.place.String()]
+			if clock && !vp.whole() {
+				// A word-level variable inside a whole-leaf clock read cannot
+				// be checked against both without moving the clock text.
 				return refuse(fmt.Sprintf("%s was learned both as variable %s and as %s, a read of the application's clock: keploy cannot hold one value to both, so it refuses the call. Record the test again", vp.raw, d.name, o.String()))
 			}
 			r, ok := rec.read(vp)
@@ -811,15 +829,21 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 			if l.body && l.kind != r.kind && typeChange == nil {
 				typeChange = typeChanged(m.Name, d.name, vp, r.raw, l.raw)
 			}
-			if k := leafKey(vp.place); vp.whole() {
-				if asRecorded, ok = asRecorded.putBack(vp.place, r); !ok {
-					return nil, nil
+			// A read of the application's clock a variable also binds or uses
+			// keeps the call's own live value so fitsRecording (strictDiff)
+			// checks it against this call's clock window, while liveAt records
+			// it for holdVariables (parity with Mongo's variable pass).
+			if !clock {
+				if k := leafKey(vp.place); vp.whole() {
+					if asRecorded, ok = asRecorded.putBack(vp.place, r); !ok {
+						return nil, nil
+					}
+				} else {
+					if wordsAt[k] == nil {
+						wordLeaves = append(wordLeaves, k)
+					}
+					wordsAt[k] = append(wordsAt[k], wordBack{vp: vp, name: d.name, put: variables.WordPut{At: vp.at, From: l.value, To: r.value}})
 				}
-			} else {
-				if wordsAt[k] == nil {
-					wordLeaves = append(wordLeaves, k)
-				}
-				wordsAt[k] = append(wordsAt[k], wordBack{vp: vp, name: d.name, put: variables.WordPut{At: vp.at, From: l.value, To: r.value}})
 			}
 			liveAt[vp.key()] = l
 			if leaf, ok := learn.LeafPath(vp.place.String()); ok {
@@ -892,7 +916,7 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 	// keploy.yml's entry with patterns names is left as the call sent it:
 	// those patterns decide it in the comparison below, and no noise
 	// learned there excuses a value they refuse.
-	user := h.newStrictNoise(headerNoise, userBodyNoise, urlNoise)
+	user := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise)
 	user.declaredRules = rules
 	for k := range m.Spec.ReqBodyNoise {
 		raw, ok := learn.VarPlace(learn.Leaf{Path: k}, jsonBody)
@@ -940,7 +964,11 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 	if table == nil {
 		return nil, &varProblem{mock: m.Name, why: "this keploy's mock store keeps no variables, so it cannot follow them", next: "run the keploy agent of this keploy version"}
 	}
-	return holdVariables(m, decls, liveAt, table, user.timeForm, refuse)
+	var declared map[string]bool
+	if user.timeForm && m != nil && user.sources != nil && provenswitch.On() {
+		declared = learn.WholeDeclaredClockFields(user.sources(m.Name))
+	}
+	return holdVariables(m, decls, liveAt, table, user.timeForm, declared, refuse)
 }
 
 // typeChanged is the evidence of a call that sent actual, a value of another
@@ -961,7 +989,7 @@ func typeChanged(mock, name string, vp varPlace, expected, actual string) *varPr
 // (liveAt holds the call's values at m's places): it returns the hit and what
 // it binds, or the evidence why they do not hold, or neither when the call is
 // another test's.
-func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, table *variables.Table, timeForm bool, refuse func(string) (*varHit, *varProblem)) (*varHit, *varProblem) {
+func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, table *variables.Table, timeForm bool, declared map[string]bool, refuse func(string) (*varHit, *varProblem)) (*varHit, *varProblem) {
 	// 2. The variables hold.
 	hit := &varHit{mock: m, decls: decls, local: map[string]variables.Binding{}, saw: map[string]string{}}
 	taken := map[string]variables.Binding{} // this call's new bindings, by name
@@ -973,7 +1001,7 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 			if v.empty() {
 				return nil, emptyBind(m.Name, d, v)
 			}
-			if p := holdsAt(m.Name, d, places, v.value, m.Name, d.bind.raw, liveAt, timeForm); p != nil {
+			if p := holdsAt(m.Name, d, places, v.value, m.Name, d.bind.raw, "", liveAt, timeForm); p != nil {
 				return nil, p
 			}
 			hit.local[d.name] = variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: d.bind.raw}
@@ -995,7 +1023,7 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 				// another test's too.
 				return nil, nil
 			}
-			if p := holdsAt(m.Name, d, places, bound.Value, bound.Mock, bound.Place, liveAt, timeForm); p != nil {
+			if p := holdsAt(m.Name, d, places, bound.Value, bound.Mock, bound.Place, bound.ClockForm, liveAt, timeForm); p != nil {
 				return nil, p
 			}
 			continue
@@ -1048,7 +1076,7 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 		if v.empty() {
 			return nil, emptyBind(m.Name, d, v)
 		}
-		if p := holdsAt(m.Name, d, places, v.value, m.Name, d.bind.raw, liveAt, timeForm); p != nil {
+		if p := holdsAt(m.Name, d, places, v.value, m.Name, d.bind.raw, "", liveAt, timeForm); p != nil {
 			return nil, p
 		}
 		// Two variables are two values: a value the test bound already, as
@@ -1062,15 +1090,32 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 		for _, b := range taken {
 			others = append(others, b)
 		}
+		bindTimeByForm := false
+		if timeForm && !d.echo && d.bind != nil && d.bind.whole() {
+			t := learn.String
+			if v.number() {
+				t = learn.Number
+			}
+			recLeaf := learn.Leaf{Path: d.bind.raw, Type: t, Value: d.recorded}
+			liveLeaf := learn.Leaf{Path: d.bind.raw, Type: t, Value: v.value}
+			clockDeclared := declared[d.bind.raw]
+			if !clockDeclared && d.bind.place.Part == variables.PartBody {
+				if lp, ok := learn.LeafPath(d.bind.raw); ok {
+					clockDeclared = declared[lp]
+				}
+			}
+			bindTimeByForm = learn.TimeBindByForm(d.bind.raw, recLeaf, liveLeaf, nil, clockDeclared, d.clock, false, timeForm)
+		}
+		cand := runOf[d.name].On(variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: d.bind.raw, Clock: d.clock, TimeByForm: bindTimeByForm})
 		for _, b := range others {
-			if variables.TwoValues(b, runOf[d.name].On(variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Clock: d.clock})) {
+			if variables.TwoValues(b, cand) {
 				return nil, (&varProblem{
 					mock: m.Name, name: d.name, place: d.bind.raw, expected: "a value other than variable " + b.Name + "'s", actual: v.value,
 					next: fmt.Sprintf("the application sent %s's value where it sent %s's when the test was recorded: fix the application, or re-record the test if that is intended", b.Name, d.name),
 				}).say("this call binds variable %s at %s to %q, which is variable %s's value in this test (bound at %s %s); they were two values when the test was recorded", d.name, d.bind.raw, said{v.value, d.bind.place}, b.Name, b.Mock, b.Place).boundAt(b.Mock)
 			}
 		}
-		taken[d.name] = runOf[d.name].On(variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: d.bind.raw, Clock: d.clock})
+		taken[d.name] = cand
 	}
 	for _, d := range decls {
 		if b, ok := taken[d.name]; ok {
@@ -1173,14 +1218,15 @@ func placeKey(p variables.Place) string {
 }
 
 // holdsAt checks that every request place of d holds want, the value the
-// variable has (taken at boundMock boundPlace).
-func holdsAt(mock string, d varDecl, places []varPlace, want, boundMock, boundPlace string, liveAt map[string]held, timeForm bool) *varProblem {
+// variable has (taken at boundMock boundPlace; clockForm is non-empty when the
+// binding came from a test-process patched-clock read).
+func holdsAt(mock string, d varDecl, places []varPlace, want, boundMock, boundPlace, clockForm string, liveAt map[string]held, timeForm bool) *varProblem {
 	for _, vp := range places {
 		l := liveAt[vp.key()]
 		if variables.SameValue(want, l.value, l.number()) {
 			continue
 		}
-		if heldByForm(d, vp, l, timeForm) {
+		if heldByForm(d, vp, l, clockForm, timeForm) {
 			continue
 		}
 		verb := "sent"
@@ -1208,20 +1254,26 @@ func holdsAt(mock string, d varDecl, places []varPlace, want, boundMock, boundPl
 
 // heldByForm reports whether l, what the call carries at vp, a use of d
 // that does not hold d's value, passes the use's check by form under the
-// time default (timeForm; models.MockVariable.ByForm, learn.HoldsByForm): a
-// time the application stamped there, two reads of its clock that fell in
-// one second when recorded and in two in this replay. Never at d's bind, at
-// an echo's place, or at a use the learn step gave no such check.
-func heldByForm(d varDecl, vp varPlace, l held, timeForm bool) bool {
-	o, ok := d.byForm[vp.raw]
-	if !ok || d.echo || d.bind != nil && vp.raw == d.bind.raw || !vp.whole() {
+// time default (timeForm; models.MockVariable.ByForm, learn.HoldsByForm, or a
+// variable bound to a test-process patched-clock read,
+// learn.HoldsBoundClockForm): a time the application stamped there, two reads
+// of its clock that fell in one second when recorded and in two in this
+// replay. Never at d's bind, at an echo's place, or at a use with neither
+// check.
+func heldByForm(d varDecl, vp varPlace, l held, clockForm string, timeForm bool) bool {
+	if d.echo || d.bind != nil && vp.raw == d.bind.raw || !vp.whole() {
 		return false
 	}
 	t := learn.String
 	if l.number() {
 		t = learn.Number
 	}
-	return learn.HoldsByForm(o, learn.Leaf{Path: vp.raw, Type: t, Value: l.value}, timeForm)
+	leaf := learn.Leaf{Path: vp.raw, Type: t, Value: l.value}
+	if o, ok := d.byForm[vp.raw]; ok && learn.HoldsByForm(o, leaf, timeForm) {
+		return true
+	}
+	recLeaf := learn.Leaf{Path: vp.raw, Type: t, Value: d.recorded}
+	return learn.HoldsBoundClockForm(clockForm, vp.raw, recLeaf, leaf, timeForm)
 }
 
 func emptyBind(mock string, d varDecl, v held) *varProblem {
@@ -1392,6 +1444,58 @@ func (h *HTTP) fullRoundVariables(ctx context.Context, input *req, mockDb integr
 	}
 }
 
+// preferLatestStartupBootVarHits applies the same latest-boot startup ordering
+// as preferLatestStartupBoot to variable-pass hits so variable-bearing startup
+// recordings from a later boot beat earlier-boot failures across lifetimes and
+// tiers, while keeping owned open-test recordings first and post-cutoff session
+// recordings in the tail. Zero-allocation fast path when no non-owned startup
+// hit carries a non-zero boot epoch.
+func preferLatestStartupBootVarHits(hits []*varHit, own func(*models.Mock) bool, startupCutoff time.Time) []*varHit {
+	if len(hits) <= 1 {
+		return hits
+	}
+	hasMultiBoot := false
+	for _, h := range hits {
+		if own != nil && own(h.mock) {
+			continue
+		}
+		if isStartupBootCandidate(h.mock, startupCutoff) && models.BootEpochOf(h.mock) > 0 {
+			hasMultiBoot = true
+			break
+		}
+	}
+	if !hasMultiBoot {
+		return hits
+	}
+	out := make([]*varHit, len(hits))
+	copy(out, hits)
+	sort.SliceStable(out, func(i, j int) bool {
+		mi, mj := out[i].mock, out[j].mock
+		ownI := own != nil && own(mi)
+		ownJ := own != nil && own(mj)
+		if ownI != ownJ {
+			return ownI
+		}
+		if ownI {
+			return false
+		}
+		preI := isStartupBootCandidate(mi, startupCutoff)
+		preJ := isStartupBootCandidate(mj, startupCutoff)
+		if preI != preJ {
+			return preI
+		}
+		if !preI {
+			return false
+		}
+		ei, ej := models.BootEpochOf(mi), models.BootEpochOf(mj)
+		if ei != ej {
+			return ei > ej
+		}
+		return false
+	})
+	return out
+}
+
 // pickHit chooses the hit that answers: the first of hits, and among the
 // reusable (ConsumeCursorSaturate) recordings of this call whose variables
 // hold, the first in record order not yet served, else the last (a call past
@@ -1409,6 +1513,7 @@ func (h *HTTP) fullRoundVariables(ctx context.Context, input *req, mockDb integr
 // non-nil, is then the call's miss. commit marks the answer served once the
 // call is answered (nil when no mark applies).
 func (h *HTTP) pickHit(hits []*varHit, own func(*models.Mock) bool, mockDb integrations.MockMemDb, statefulMocks bool, member func(*models.Mock) bool) (*varHit, func(), *answeredSequence) {
+	hits = preferLatestStartupBootVarHits(hits, own, integrations.StartupCutoffOf(mockDb))
 	first := hits[0]
 	if !statefulMocks || first.mock.TestModeInfo.Consume != models.ConsumeCursorSaturate {
 		return first, nil, nil
@@ -1470,6 +1575,9 @@ func (h *HTTP) variableMember(ctx context.Context, input *req, scope varScope, h
 // a disagreement of the check and the table: a problem, never a retry, which
 // would be refused again forever.
 func (h *HTTP) serveVariables(ctx context.Context, hit *varHit, mockDb integrations.MockMemDb, logPlaces func() redactedPlaces) (served *models.Mock, problem *varProblem, retry bool, err error) {
+	if hook := beforeClaimHook(ctx); hook != nil && !hook(hit.mock) {
+		return nil, nil, false, errClaimPreempted
+	}
 	return h.serveVariablesBy(hit, mockDb, func(m *models.Mock) bool { return h.updateMock(ctx, m, mockDb, nil) }, nil, logPlaces)
 }
 
@@ -1964,7 +2072,7 @@ func (h *HTTP) exactOnly(ctx context.Context, input *req, pool []*models.Mock, m
 	if len(pool) == 0 {
 		return nil, false, false, nil
 	}
-	served, _, retry, err := h.strictServe(ctx, input, pool, pool, mockDb, h.newStrictNoise(headerNoise, userBodyNoise, urlNoise).withSources(mockDb), statefulMocks)
+	served, _, retry, err := h.strictServe(ctx, input, pool, pool, mockDb, h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb), statefulMocks)
 	if err != nil || retry || served == nil {
 		return nil, false, retry, err
 	}

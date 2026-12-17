@@ -19,6 +19,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent/token"
 	"go.keploy.io/server/v3/pkg/service/agent"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -78,10 +79,16 @@ func (noFlags) AddFlags(*cobra.Command) error                       { return nil
 func (noFlags) ValidateFlags(context.Context, *cobra.Command) error { return nil }
 func (noFlags) Validate(context.Context, *cobra.Command) error      { return nil }
 
+// testAgentToken is the control-plane token the agents these tests start are
+// handed, as every launcher hands its agent one: an agent with none refuses to
+// start (TestAgent_WithoutATokenRefusesToStart), before what a test is about.
+const testAgentToken = "5e55105e55105e55105e55105e55105e55105e55105e55105e55105e55105e55"
+
 // runAgent runs the agent command's RunE against factory and returns the exit
 // code the process would end with.
 func runAgent(t *testing.T, ctx context.Context, factory ServiceFactory) int {
 	t.Helper()
+	t.Setenv(token.Env, testAgentToken)
 	utils.ErrCode = 0
 	t.Cleanup(func() { utils.ErrCode = 0 })
 	cmd := Agent(ctx, zap.NewNop(), &config.Config{}, factory, noFlags{})
@@ -113,8 +120,12 @@ func TestAgentThatCannotStartExitsNonZero(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			start := time.Now()
 			if got := runAgent(t, ctx, tc.factory); got != tc.want {
 				t.Fatalf("exit code %d, want %d", got, tc.want)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("failed agent startup took %v to exit; server goroutine must unblock on serverCtx cancellation", elapsed)
 			}
 		})
 	}
@@ -206,7 +217,7 @@ func startHangupAgent(t *testing.T, hold bool, env ...string) (dir string, agent
 
 	dir = t.TempDir()
 	agent = exec.Command(os.Args[0], "-test.run=^TestAgentDiesOfAHangUp$")
-	agent.Env = append(os.Environ(), agentHangupHelperEnv+"="+dir)
+	agent.Env = append(os.Environ(), agentHangupHelperEnv+"="+dir, token.Env+"="+testAgentToken)
 	if hold {
 		agent.Env = append(agent.Env, agentHangupHoldEnv+"=1")
 	}
@@ -456,4 +467,37 @@ func ignoredSignals(t *testing.T, pid int) uint64 {
 	}
 	t.Fatalf("pid %d's status has no SigIgn line:\n%s", pid, b)
 	return 0
+}
+
+type errServiceFactory struct{ err error }
+
+func (f errServiceFactory) GetService(context.Context, string) (interface{}, error) {
+	return nil, f.err
+}
+
+type noopCmdConfigurator struct{}
+
+func (noopCmdConfigurator) AddFlags(*cobra.Command) error                       { return nil }
+func (noopCmdConfigurator) ValidateFlags(context.Context, *cobra.Command) error { return nil }
+func (noopCmdConfigurator) Validate(context.Context, *cobra.Command) error      { return nil }
+
+func TestAgentGetServiceErrorPreservesExitCode(t *testing.T) {
+	prev := utils.ErrCode
+	t.Cleanup(func() { utils.ErrCode = prev })
+	utils.ErrCode = 0
+
+	cmd := Agent(
+		context.Background(),
+		zap.NewNop(),
+		config.New(),
+		errServiceFactory{err: fmt.Errorf("low-latency preflight: %w", utils.ErrEnvironmentUnsupported)},
+		noopCmdConfigurator{},
+	)
+	cmd.SetArgs(nil)
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if utils.ErrCode != utils.ExitEnvironmentUnsupported {
+		t.Fatalf("utils.ErrCode = %d, want %d (ExitEnvironmentUnsupported)", utils.ErrCode, utils.ExitEnvironmentUnsupported)
+	}
 }

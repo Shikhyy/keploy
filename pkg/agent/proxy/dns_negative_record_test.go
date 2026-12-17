@@ -13,7 +13,6 @@ import (
 	"github.com/miekg/dns"
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/netnames"
-	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -97,8 +96,8 @@ func recordQuestions(t *testing.T, host, port string, qs ...dns.Question) ([]*mo
 // recordThrough is recordQuestions against p's upstream servers.
 func recordThrough(t *testing.T, p *Proxy, qs ...dns.Question) ([]*models.Mock, []dnsCacheEntry) {
 	t.Helper()
+	isolateGlobalSyncMock(t)
 	mc := make(chan *models.Mock, 64)
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	p.recordedDNSMocks = newRecordedDNSMocksCache()
 	session := &agent.Session{Mode: models.MODE_RECORD, MC: mc}
 
@@ -428,7 +427,10 @@ func TestReplayServesNODATAOverNXDOMAINInEitherOrder(t *testing.T) {
 	mgr.SetFilteredMocks([]*models.Mock{nx, nodata})
 	p := &Proxy{logger: zap.NewNop(), mockManager: mgr}
 	other := dns.Question{Name: q.Name, Qtype: dns.TypeA, Qclass: dns.ClassINET}
-	if got, ok := p.getMockedDNSResponse(other); ok {
+	if got, ok, err := p.getMockedDNSResponse(other); err != nil || ok {
+		if err != nil {
+			t.Fatalf("getMockedDNSResponse(%s) unexpected err: %v", other.Name, err)
+		}
 		t.Fatalf("served %+v for %s %s, which holds no recorded answer", got.Msg, dns.TypeToString[other.Qtype], other.Name)
 	}
 }
@@ -507,7 +509,10 @@ func TestReplayPrefersAResolvedAnswerAcrossMockTiers(t *testing.T) {
 			mgr.SetFilteredMocks(tc.filtered)
 			mgr.SetUnFilteredMocks(tc.unfilter)
 			p := &Proxy{logger: zap.NewNop(), mockManager: mgr}
-			got, ok := p.getMockedDNSResponse(q)
+			got, ok, err := p.getMockedDNSResponse(q)
+			if err != nil {
+				t.Fatalf("getMockedDNSResponse(%s) unexpected err: %v", q.Name, err)
+			}
 			if !ok || !equalStrings(rrStrings(got.Answer), tc.want) {
 				t.Fatalf("served %+v, want %q", got.Msg, tc.want)
 			}
@@ -705,9 +710,9 @@ func prefixUpstream(t *testing.T) (host, port string) {
 // each kind (dnsMockRank).
 func recordEach(t *testing.T, qs []dns.Question) [3]int {
 	t.Helper()
+	isolateGlobalSyncMock(t)
 	host, port := prefixUpstream(t)
 	mc := make(chan *models.Mock, 2*len(qs))
-	t.Cleanup(func() { syncMock.Get().SetOutputChannel(nil) })
 	p := &Proxy{logger: zap.NewNop(), dnsUpstreamServers: []string{host}, dnsUpstreamPort: port, recordedDNSMocks: newRecordedDNSMocksCache()}
 	session := &agent.Session{Mode: models.MODE_RECORD, MC: mc}
 	for _, q := range qs {

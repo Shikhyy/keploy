@@ -38,7 +38,10 @@ import (
 // healthPollInterval is how often the --health-url probe is retried while waiting for 2xx.
 const healthPollInterval = 500 * time.Millisecond
 
-// healthProbeTimeout bounds a single GET attempt to --health-url.
+// healthProbeTimeout bounds TCP dial and TLS handshake on a single GET attempt
+// to --health-url. Once connected, the request inherits the caller's poll
+// context instead of aborting after 1s, so a slow-booting server never ends up
+// with abandoned concurrent health requests still running when test-1 starts.
 const healthProbeTimeout = 1 * time.Second
 
 // healthPoller is swapped out in tests; production wires to net/http via httpHealthPoll.
@@ -49,19 +52,52 @@ var healthPoller = httpHealthPoll
 // it would be one more of keploy's connections the app holds as it stops, and
 // an app that waits for its open connections then (Python's ThreadingTCPServer
 // joins each one's thread) could not stop.
-var healthClient = &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}
+var healthClient = newHealthClient()
 
-// httpHealthPoll issues a single GET to url with a short per-request timeout and reports
-// whether it returned a 2xx status. Non-2xx, transport errors, and timeouts all report false;
-// the caller decides whether to retry.
+func newHealthClient() *http.Client {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{
+			ForceAttemptHTTP2: true,
+		}
+	}
+	tr.DialContext = (&net.Dialer{
+		Timeout:   healthProbeTimeout,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	tr.TLSHandshakeTimeout = healthProbeTimeout
+	return &http.Client{Transport: tr}
+}
+
+// httpHealthPoll issues a single GET to url and reports whether it returned a
+// 2xx status. Non-2xx, transport errors, and dial/TLS/context timeouts all
+// report false; the caller decides whether to retry.
 //
-// The response body is fully drained (io.Copy to io.Discard) before Close so the underlying
+// TCP dial and TLS handshake are bounded by healthProbeTimeout so an
+// unreachable port or stalled handshake fails fast. Once connected, the
+// request waits on ctx (the overall poll ceiling / cancellation) rather than
+// canceling after 1s: servers such as Dropwizard/Jetty or Spring/Tomcat open
+// their listen socket before servlet initialization completes, and canceling
+// connected probes every second queues multiple abandoned GETs in the server
+// that then race with the first replayed tests (polluting per-test dedup
+// coverage and consuming per-test mocks).
+//
+// The response body is drained (io.Copy to io.Discard) before Close so the underlying
 // TCP connection can be returned to healthClient's keep-alive pool and reused by the
 // next poll iteration. Without the drain, net/http treats the connection as dirty and opens
 // a new socket every 500ms, which is pure overhead against an endpoint we are going to hit
-// many times in a row.
+// many times in a row. The drain begins once the app has answered (its status line and
+// headers are in), so it is bounded by healthProbeTimeout: a body that never ends or
+// trickles (a streamed answer, an HTTP/1.1 answer with no length on a connection the
+// server keeps open) cannot hold the poll to its ceiling, and a body cut there only costs
+// the connection, never a request still waiting for its answer.
 func httpHealthPoll(ctx context.Context, url string) bool {
-	reqCtx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
+	if ctx.Err() != nil {
+		return false
+	}
+	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
@@ -71,11 +107,10 @@ func httpHealthPoll(ctx context.Context, url string) bool {
 	if err != nil {
 		return false
 	}
-	defer func() {
-		// Drain first, then close — enables HTTP keep-alive reuse across poll iterations.
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
+	drainBound := time.AfterFunc(healthProbeTimeout, cancel)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	drainBound.Stop()
+	_ = resp.Body.Close()
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
@@ -670,11 +705,22 @@ func waitForHTTPServingPathOr(ctx context.Context, scheme, host, port, path stri
 // (the application exited, or the user stopped keploy), and stage 2 is
 // bounded by HealthPollTimeout counted from the accept. For any other, both
 // stages share HealthPollTimeout counted from the gate's start, as nothing
-// but the caller's stop would end a wait with no limit. Past the ceiling the
-// gate WARNS and proceeds. It can only ever wait LONGER than --delay, never
-// shorter, and never weakens an assertion. Returns false only on context
-// cancellation.
+// but the caller's stop would end a wait with no limit. If stage 1 never
+// accepts within the ceiling, the app is not listening and the gate treats it
+// as not ready (returning false with an honest reason, never firing tests into
+// a refusing port). Past stage 2's ceiling (after TCP has already accepted),
+// the gate warns and proceeds. It can only ever wait LONGER than --delay,
+// never shorter, and never weakens an assertion.
 func gateOnAppAddress(ctx context.Context, logger *zap.Logger, cfg *config.Config, host, port, label string, probe httpProbeTarget) bool {
+	ready, _ := gateOnAppAddressStatus(ctx, logger, cfg, host, port, label, probe)
+	return ready
+}
+
+// gateOnAppAddressStatus is gateOnAppAddress returning the honest not-ready
+// reason when stage 1 TCP accept never succeeds within the ceiling (notReady !=
+// ""). A context cancellation returns (false, "") so callers still classify
+// aborts separately from readiness timeouts.
+func gateOnAppAddressStatus(ctx context.Context, logger *zap.Logger, cfg *config.Config, host, port, label string, probe httpProbeTarget) (bool, string) {
 	ceiling := cfg.Test.HealthPollTimeout
 	if ceiling <= 0 {
 		ceiling = config.DefaultHealthPollTimeout
@@ -682,30 +728,38 @@ func gateOnAppAddress(ctx context.Context, logger *zap.Logger, cfg *config.Confi
 	httpCeiling := ceiling
 	if pkg.AppExitEnds(ctx) {
 		if waitForAccept(ctx, logger, label, host, port) != nil {
-			return false
+			return false, ""
 		}
 	} else {
 		// keploy does not run the application's process, so no exit of it
-		// would end a wait with no limit: both stages share the ceiling,
-		// and past it the gate warns and fires the tests.
+		// would end a wait with no limit: both stages share the ceiling. If
+		// TCP never accepts within the ceiling, nothing is listening on the
+		// port, so treat the app as not ready and never fire tests early.
 		deadline := time.Now().Add(ceiling)
 		if err := pkg.WaitForPort(ctx, host, port, ceiling); err != nil {
 			if ctx.Err() != nil {
-				return false
+				return false, ""
 			}
-			logger.Warn("app address did not accept a connection within the ceiling; firing tests anyway (replay may see status_code got=0)",
+			addr := net.JoinHostPort(host, port)
+			logger.Error("app address did not accept a connection within the ceiling; treating app as not ready and firing no tests",
 				zap.String("gate", label),
 				zap.String("host", models.HostLogName(ctx, host)),
 				zap.String("port", port),
 				zap.Duration("ceiling", ceiling),
 				zap.Error(models.HostsInError(ctx, err, host)))
-			return true
+			return false, fmt.Sprintf("app address %s did not accept a connection within %s", addr, ceiling)
 		}
 		httpCeiling = time.Until(deadline)
 	}
+	if ctx.Err() != nil {
+		return false, ""
+	}
 
-	if !probe.ok || probe.tcpOnly || httpCeiling <= 0 {
-		return true
+	if !probe.ok || httpCeiling <= 0 {
+		return true, ""
+	}
+	if probe.tcpOnly {
+		return gateOnGRPCServing(ctx, logger, label, ceiling, httpCeiling, probe), ""
 	}
 
 	hctx, cancel := context.WithTimeout(ctx, httpCeiling)
@@ -722,7 +776,7 @@ func gateOnAppAddress(ctx context.Context, logger *zap.Logger, cfg *config.Confi
 		}
 		err := waitForHTTPServingPathOr(hctx, scheme, probe.host, probe.port, cfg.Test.HealthPath, probe.lostReach(hctx))
 		if !errors.Is(err, errProbeTargetUnreachable) {
-			return reportHTTPGate(ctx, logger, label, cfg, ceiling, probe, err)
+			return reportHTTPGate(ctx, logger, label, cfg, ceiling, probe, err), ""
 		}
 		// Chosen before the app listened, and it turns out to listen where the
 		// host cannot reach it (only on 127.0.0.1 behind a published port):
@@ -731,9 +785,175 @@ func gateOnAppAddress(ctx context.Context, logger *zap.Logger, cfg *config.Confi
 			zap.String("gate", label), zap.String("probeHost", models.HostLogName(ctx, probe.host)), zap.String("probePort", probe.port))
 		if probe = probe.src.nextTarget(hctx); !probe.ok {
 			logger.Debug("readiness gate: no HTTP test the host can reach; the TCP-accept stage stands", zap.String("gate", label))
-			return ctx.Err() == nil
+			return ctx.Err() == nil, ""
 		}
 	}
+}
+
+// gateOnGRPCServing is the second stage of the readiness gate for a gRPC test
+// set: the application answers on the address, not only something accepting
+// for it. In a Docker or compose replay, Docker's userland proxy accepts on a
+// published port before the application listens behind it, and closes each
+// connection it cannot pass on: an accept proves nothing there, and tests fired
+// on it fail with "Unavailable … broken pipe" (keploy/enterprise#3693). Past
+// its ceiling the gate warns and fires the tests, as the HTTP stage does.
+// Returns false only on context cancellation.
+func gateOnGRPCServing(ctx context.Context, logger *zap.Logger, label string, ceiling, stage time.Duration, probe httpProbeTarget) bool {
+	gctx, cancel := context.WithTimeout(ctx, stage)
+	defer cancel()
+	if err := waitForGRPCServing(gctx, probe.host, probe.port); err != nil {
+		if ctx.Err() != nil {
+			return false
+		}
+		logger.Warn("app address accepted TCP but never answered an HTTP/2 connection preface within --health-poll-timeout; firing tests anyway (gRPC tests may fail with Unavailable)",
+			zap.String("gate", label),
+			zap.String("probeHost", models.HostLogName(ctx, probe.host)),
+			zap.String("probePort", probe.port),
+			zap.Duration("ceiling", ceiling),
+			zap.Error(err))
+		return true
+	}
+	logger.Debug("app readiness confirmed by an answer to an HTTP/2 connection preface",
+		zap.String("gate", label),
+		zap.String("probeHost", models.HostLogName(ctx, probe.host)),
+		zap.String("probePort", probe.port))
+	return true
+}
+
+// grpcReadinessPreface is what a gRPC client sends first: the HTTP/2
+// connection preface and an empty SETTINGS frame.
+var grpcReadinessPreface = append([]byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), 0, 0, 0, 0x4, 0, 0, 0, 0, 0)
+
+// grpcProbeTry bounds one try of waitForGRPCServing: its dial, and its wait
+// for the first byte back.
+const grpcProbeTry = time.Second
+
+// waitForGRPCServing tries, until ctx ends, to open a connection to host:port,
+// send it the HTTP/2 connection preface, and read a byte back, or, failing
+// that, complete or be refused a TLS handshake (grpcAnswers). Any answer is
+// the application: a gRPC server answers the preface with its SETTINGS
+// frame, and one serving TLS its handshake, while Docker's userland proxy,
+// with nothing listening behind it, closes the connection without a word. It returns nil on the first
+// answer, and the last try's error when ctx ends first.
+func waitForGRPCServing(ctx context.Context, host, port string) error {
+	addr := net.JoinHostPort(host, port)
+	wait := 100 * time.Millisecond
+	var last error
+	for {
+		last = grpcAnswers(ctx, addr)
+		if last == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w (last try: %v)", ctx.Err(), last)
+		case <-time.After(wait):
+		}
+		if wait < time.Second {
+			wait *= 2
+		}
+	}
+}
+
+// grpcAnswers is one try of waitForGRPCServing: the plaintext preface (h2c),
+// then, when that brings no byte back, a TLS handshake, since a gRPC server
+// serving TLS (grpc-go's credentials) closes a plaintext connection
+// unanswered. So a TLS application is probed with two connections a try
+// until it answers.
+func grpcAnswers(ctx context.Context, addr string) error {
+	plainErr := grpcAnswersPlain(ctx, addr)
+	if plainErr == nil {
+		return nil
+	}
+	if err := grpcAnswersTLS(ctx, addr); err != nil {
+		return fmt.Errorf("%w; over TLS: %w", plainErr, err)
+	}
+	return nil
+}
+
+// grpcAnswersTLS opens a TLS connection to addr. A handshake that completes,
+// a certificate it cannot verify (the server sent one: it is listening; a
+// replay's app commonly serves a self-signed or private-CA certificate), an
+// alert the server sends, whenever in the handshake it comes (crypto/tls
+// reports one received as a *net.OpError whose Op is "remote error": a
+// server that speaks no h2 refuses ALPN so, one that speaks only TLS 1.0/1.1
+// refuses the version, one with a trusted certificate that requires a
+// client certificate under TLS 1.2 refuses the probe's empty one), or a
+// reply that is no TLS record
+// at all is a server answering; a connection closed or reset with nothing
+// said (Docker's userland proxy with nothing listening behind it) is not.
+// Verification stays on: the probe sends no data, and whether the
+// certificate is trusted is not what it asks.
+// grpcProbeEmptyRootCAs is an empty root pool used by grpcAnswersTLS so
+// certificate verification never triggers crypto/x509's lazy system CA bundle
+// parse (/etc/ssl/certs) inside the short readiness probe timeout. Verification
+// stays enabled (InsecureSkipVerify remains false); any peer presenting a
+// certificate fails chain verification against the empty pool with
+// CertificateVerificationError, which grpcAnswersTLS accepts as proof that the
+// server answered TLS.
+var grpcProbeEmptyRootCAs = x509.NewCertPool()
+
+func grpcTLSProbeClientConfig(host string) *tls.Config {
+	return &tls.Config{
+		ServerName: host,
+		NextProtos: []string{"h2"},
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    grpcProbeEmptyRootCAs,
+	}
+}
+
+func grpcAnswersTLS(ctx context.Context, addr string) error {
+	dctx, cancel := context.WithTimeout(ctx, grpcProbeTry)
+	defer cancel()
+	raw, err := (&net.Dialer{}).DialContext(dctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	// A name to verify against, which verification needs: the address's
+	// host, or localhost for one that names none (":port"). A mismatch is
+	// an unverifiable certificate, an answer all the same.
+	host, _, _ := net.SplitHostPort(addr)
+	if host == "" {
+		host = "localhost"
+	}
+	conn := tls.Client(raw, grpcTLSProbeClientConfig(host))
+	defer func() { _ = conn.Close() }()
+	err = conn.HandshakeContext(dctx)
+	var alert *net.OpError
+	var notTLS tls.RecordHeaderError
+	var unverified *tls.CertificateVerificationError
+	switch {
+	case err == nil, errors.As(err, &unverified), errors.As(err, &alert) && alert.Op == "remote error", errors.As(err, &notTLS):
+		return nil
+	}
+	return err
+}
+
+// grpcAnswersPlain sends the plaintext HTTP/2 preface and waits for a byte.
+func grpcAnswersPlain(ctx context.Context, addr string) error {
+	dctx, cancel := context.WithTimeout(ctx, grpcProbeTry)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(dctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	// ctx's end (keploy stopped, the application exited) ends the read at
+	// once, not at the try's deadline.
+	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
+	deadline := time.Now().Add(grpcProbeTry)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+	if _, err := conn.Write(grpcReadinessPreface); err != nil {
+		return fmt.Errorf("send the HTTP/2 preface: %w", err)
+	}
+	var b [1]byte
+	if _, err := io.ReadFull(conn, b[:]); err != nil {
+		return fmt.Errorf("no answer to the HTTP/2 preface: %w", err)
+	}
+	return nil
 }
 
 // waitForAccept blocks until host:port accepts a TCP connection, or ctx ends
@@ -790,7 +1010,7 @@ func healthProbePathForLog(configured string) string {
 
 // httpProbeTarget is the address a recorded test case actually dials, used as
 // the target of the readiness gate (an HTTP round-trip for HTTP sets, or
-// TCP-accept only when tcpOnly is true for non-HTTP sets such as gRPC).
+// an HTTP/2-preface answer when tcpOnly is true for non-HTTP sets such as gRPC).
 type httpProbeTarget struct {
 	scheme, host, port string
 	// appPort is the app's port the test was recorded on, which port leads
@@ -798,8 +1018,9 @@ type httpProbeTarget struct {
 	appPort uint16
 	ok      bool
 	// tcpOnly marks an address the set's tests dial whose kind has no
-	// HTTP round-trip to gate on (a gRPC test set): the TCP-accept stage
-	// is the whole gate.
+	// HTTP round-trip to gate on (a gRPC test set): after the TCP accept,
+	// the gate waits for an answer to an HTTP/2 connection preface
+	// (gateOnGRPCServing) instead.
 	tcpOnly bool
 	// src, when set, is where the target came from: the gate asks it again
 	// while probing, and takes the set's next target from it when the host
@@ -851,7 +1072,8 @@ func resolveTestSetProbeTarget(ctx context.Context, testCfg config.Test, testCas
 // probeTargetForSet is the readiness gate's target for a test set: the
 // round-trip probe an HTTP set's resolved target allows, or, when no reachable
 // HTTP test resolves, the first reachable non-HTTP (gRPC) target, which is
-// gated on its accepting a connection (tcpOnly).
+// gated on its accepting a connection and answering an HTTP/2 connection
+// preface (tcpOnly, gateOnGRPCServing).
 //
 // A gRPC test set has no HTTP round-trip to gate on, so resolveTestSetProbeTarget
 // answers ok=false for it and the first test would otherwise fire when --delay
@@ -1035,8 +1257,10 @@ func appPortReachabilityOf(instrumentation Instrumentation) pkg.AppPortReachabil
 // waited for however long it takes, and one that exits before it accepts
 // fires no test.
 //
-// With Test.HealthURL set we poll it every healthPollInterval (with a
-// per-request cap of healthProbeTimeout); the first 2xx unblocks at once. If
+// With Test.HealthURL set we poll it every healthPollInterval (dial and TLS
+// handshakes are bounded by healthProbeTimeout, while a connected request
+// waits for the poll ceiling so no abandoned health probe runs alongside
+// test-1); the first 2xx unblocks at once. If
 // HealthPollTimeout passes with no 2xx, keploy says so and waits instead for
 // the application to accept a connection on its port (gateOnAppAddresses),
 // or, with probing the address disabled, for the health URL's 2xx, saying
@@ -1050,14 +1274,23 @@ func appPortReachabilityOf(instrumentation Instrumentation) pkg.AppPortReachabil
 // For an application whose process keploy does not run, nothing but the
 // caller's stop would end a wait with no limit, so the bounded waits stay: a
 // health URL that does not answer 2xx within HealthPollTimeout falls back to
-// the fixed Test.Delay, and an address gate warns and fires the tests past
-// HealthPollTimeout (gateOnAppAddress).
+// the fixed Test.Delay, and an address gate that never accepts TCP within
+// HealthPollTimeout treats the app as not ready and fires no tests
+// (gateOnAppAddress).
 //
-// Returns true when the caller should proceed to run tests, false only when ctx
-// was canceled (the application exited, or the user stopped the run). An
-// invalid HealthURL does NOT cause a false return — callers rely on this
-// contract to tell a stop from a misconfiguration (see replay.go).
+// Returns true when the caller should proceed to run tests, false when ctx
+// was canceled or when a bounded TCP-accept gate hit its ceiling with nothing
+// listening. An invalid HealthURL does NOT cause a false return — callers rely
+// on this contract to tell a stop from a misconfiguration (see replay.go).
 func waitForAppReady(ctx context.Context, logger *zap.Logger, cfg *config.Config, probe httpProbeTarget) bool {
+	ready, _, _ := waitForAppReadyStatus(ctx, logger, cfg, probe)
+	return ready
+}
+
+// waitForAppReadyStatus is waitForAppReady returning an explicit notReadyReason
+// (and the probed host for log redaction) when a bounded TCP-accept gate hits
+// its ceiling with nothing listening. A cancelled context returns (false, "", "").
+func waitForAppReadyStatus(ctx context.Context, logger *zap.Logger, cfg *config.Config, probe httpProbeTarget) (bool, string, string) {
 	// The health poll's connection to the app ends with the wait.
 	defer healthClient.CloseIdleConnections()
 	delay := time.Duration(cfg.Test.Delay) * time.Second
@@ -1078,8 +1311,8 @@ func waitForAppReady(ctx context.Context, logger *zap.Logger, cfg *config.Config
 	// would be classified by callers as TestSetStatusUserAbort + context
 	// cancellation, which is a behavior regression vs the pre-health-url
 	// fixed-delay sleep. The ERROR log still fires so operators see the
-	// misconfig, and the contract of "false only on ctx cancel" stays
-	// truthful for callers (see replay.go classification of the return).
+	// misconfig, and the contract of "false with empty reason only on ctx cancel"
+	// stays truthful for callers (see replay.go classification of the return).
 	if healthURL != "" {
 		if reason, ok := validateHealthURL(healthURL); !ok {
 			logger.Error("invalid --health-url; falling back to fixed delay",
@@ -1105,10 +1338,10 @@ func waitForAppReady(ctx context.Context, logger *zap.Logger, cfg *config.Config
 			logger.Debug("health endpoint reported 2xx; proceeding",
 				zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(healthURL))),
 			)
-			return true
+			return true, "", ""
 		}
 		if ctx.Err() != nil {
-			return false
+			return false, "", ""
 		}
 		if !pkg.AppExitEnds(ctx) {
 			// keploy does not run the application's process, so no exit of
@@ -1123,9 +1356,9 @@ func waitForAppReady(ctx context.Context, logger *zap.Logger, cfg *config.Config
 			defer fallbackTimer.Stop()
 			select {
 			case <-fallbackTimer.C:
-				return true
+				return true, "", ""
 			case <-ctx.Done():
-				return false
+				return false, "", ""
 			}
 		}
 		if cfg.Test.DisableAppReadyProbe {
@@ -1137,13 +1370,13 @@ func waitForAppReady(ctx context.Context, logger *zap.Logger, cfg *config.Config
 				zap.Duration("pollTimeout", pollCeiling),
 			)
 			defer sayStillWaiting(ctx, logger, "answer 2xx at "+targetLogName(ctx, sanitizeHealthURL(healthURL)), healthURLWaitAddr(healthURL), began)()
-			return pollHealthURL(ctx, healthURL, 0)
+			return pollHealthURL(ctx, healthURL, 0), "", ""
 		}
 		logger.Info("the health URL has not answered 2xx within the poll timeout; the first test waits instead for the application to accept a connection on its port — raise --health-poll-timeout (or test.healthPollTimeout in keploy.yml) to wait longer for the health URL",
 			zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(healthURL))),
 			zap.Duration("pollTimeout", pollCeiling),
 		)
-		return gateOnAppAddresses(ctx, logger, cfg, probe, healthURL)
+		return gateOnAppAddressesStatus(ctx, logger, cfg, probe, healthURL)
 	}
 
 	// NewTimer + defer Stop so a ctx cancel releases the timer
@@ -1156,7 +1389,7 @@ func waitForAppReady(ctx context.Context, logger *zap.Logger, cfg *config.Config
 		// --delay floor elapsed; fall through to the optional docker
 		// port-readiness gate below.
 	case <-ctx.Done():
-		return false
+		return false, "", ""
 	}
 
 	// After the --delay floor, the first test waits for the application to
@@ -1192,12 +1425,12 @@ func waitForAppReady(ctx context.Context, logger *zap.Logger, cfg *config.Config
 		// or a cancelled run reports ready and fires tests instead
 		// of reporting the abort.
 		if ctx.Err() != nil {
-			return false
+			return false, "", ""
 		}
-		return true
+		return true, "", ""
 	}
 
-	return gateOnAppAddresses(ctx, logger, cfg, probe, "")
+	return gateOnAppAddressesStatus(ctx, logger, cfg, probe, "")
 }
 
 // pollHealthURL polls --health-url until it answers 2xx (true), or ctx ends,
@@ -1234,9 +1467,14 @@ func pollHealthURL(ctx context.Context, healthURL string, ceiling time.Duration)
 // test.appReadyProbeAddr, the address the set's first test dials, or, after
 // a --health-url that did not answer in time (healthURL), that URL's own
 // address. With none known, nothing is waited for: the first test's request
-// is the probe. True once accepted, false only when ctx ends (the application
-// exited, or the user stopped keploy).
+// is the probe. True once accepted; false when ctx ends or when a bounded
+// TCP-accept gate hits its ceiling with nothing listening.
 func gateOnAppAddresses(ctx context.Context, logger *zap.Logger, cfg *config.Config, probe httpProbeTarget, healthURL string) bool {
+	ready, _, _ := gateOnAppAddressesStatus(ctx, logger, cfg, probe, healthURL)
+	return ready
+}
+
+func gateOnAppAddressesStatus(ctx context.Context, logger *zap.Logger, cfg *config.Config, probe httpProbeTarget, healthURL string) (bool, string, string) {
 	gated := false
 	host, port, ok, err := dockerPublishedHostPort(cfg.Command)
 	if err != nil {
@@ -1244,8 +1482,8 @@ func gateOnAppAddresses(ctx context.Context, logger *zap.Logger, cfg *config.Con
 	}
 	if ok {
 		gated = true
-		if !gateOnAppAddress(ctx, logger, cfg, host, port, "docker-published-port", probe) {
-			return false
+		if ready, why := gateOnAppAddressStatus(ctx, logger, cfg, host, port, "docker-published-port", probe); !ready {
+			return false, why, net.JoinHostPort(host, port)
 		}
 	}
 
@@ -1258,8 +1496,8 @@ func gateOnAppAddresses(ctx context.Context, logger *zap.Logger, cfg *config.Con
 	}
 	if ok {
 		gated = true
-		if !gateOnAppAddress(ctx, logger, cfg, host, port, "compose-published-port", probe) {
-			return false
+		if ready, why := gateOnAppAddressStatus(ctx, logger, cfg, host, port, "compose-published-port", probe); !ready {
+			return false, why, net.JoinHostPort(host, port)
 		}
 	}
 
@@ -1286,8 +1524,8 @@ func gateOnAppAddresses(ctx context.Context, logger *zap.Logger, cfg *config.Con
 				host = "127.0.0.1" // ":<port>" shorthand → localhost, parity with the docker gate
 			}
 			gated = true
-			if !gateOnAppAddress(ctx, logger, cfg, host, port, "app-ready-probe-addr", probe) {
-				return false
+			if ready, why := gateOnAppAddressStatus(ctx, logger, cfg, host, port, "app-ready-probe-addr", probe); !ready {
+				return false, why, net.JoinHostPort(host, port)
 			}
 		}
 	}
@@ -1302,16 +1540,34 @@ func gateOnAppAddresses(ctx context.Context, logger *zap.Logger, cfg *config.Con
 	// published address already covered it.
 	if !gated && probe.ok {
 		gated = true
-		if !gateOnAppAddress(ctx, logger, cfg, probe.host, probe.port, "resolved-test-target", probe) {
-			return false
+		if ready, why := gateOnAppAddressStatus(ctx, logger, cfg, probe.host, probe.port, "resolved-test-target", probe); !ready {
+			return false, why, net.JoinHostPort(probe.host, probe.port)
 		}
 	}
 	// A --health-url that did not answer in time names the app's address too.
 	if !gated {
 		if host, port, ok := healthURLAddress(healthURL); ok {
-			return gateOnAppAddress(ctx, logger, cfg, host, port, "health-url-address", httpProbeTarget{})
+			ready, why := gateOnAppAddressStatus(ctx, logger, cfg, host, port, "health-url-address", httpProbeTarget{})
+			return ready, why, net.JoinHostPort(host, port)
 		}
 	}
+	return true, "", ""
+}
+
+// tcpAddressAcceptsOnce performs a single bounded TCP connect check against
+// addr. Used when a kept-alive app previously hit its readiness ceiling on an
+// earlier test set so subsequent test sets neither fire blindly into a
+// still-refusing socket nor spend another full ceiling waiting on a dead app.
+func tcpAddressAcceptsOnce(ctx context.Context, addr string) bool {
+	if addr == "" || ctx.Err() != nil {
+		return false
+	}
+	dialer := net.Dialer{Timeout: time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
 	return true
 }
 
@@ -1417,7 +1673,8 @@ func CloneGlobalNoise(src config.GlobalNoise) config.GlobalNoise {
 // PrepareMockNoiseConfig builds the noise configuration handed to the proxy
 // integrations (OutgoingOptions.NoiseConfig) for mock matching: the global
 // noise joined with the test set's entry, cut to the buckets the agent's mock
-// matchers read (models.MockMatchingNoise: header, body, requestbody, url).
+// matchers read (models.MockMatchingNoise: header, body, requestbody,
+// requestheader, url).
 func PrepareMockNoiseConfig(globalNoise config.GlobalNoise, testSetNoise config.TestsetNoise, testSetID string) map[string]map[string][]string {
 	noiseConfig := CloneGlobalNoise(globalNoise)
 	if tsNoise, ok := testSetNoise[testSetID]; ok {
@@ -1959,13 +2216,15 @@ type TestFailure struct {
 }
 
 type TestFailureStore struct {
-	mu       sync.Mutex
-	failures []TestFailure
+	mu          sync.Mutex
+	failures    []TestFailure
+	unmadeCalls map[[2]string][]TestFailure
 }
 
 func NewTestFailureStore() *TestFailureStore {
 	return &TestFailureStore{
-		failures: make([]TestFailure, 0),
+		failures:    make([]TestFailure, 0),
+		unmadeCalls: make(map[[2]string][]TestFailure),
 	}
 }
 
@@ -2030,6 +2289,7 @@ func (tfs *TestFailureStore) AddUnmatchedCallForTest(testSetID string, testCaseI
 			NotOwned:              call.NotOwned,
 			HeldPastWindow:        call.Held, // the proxy's copy of the parser's HeldPastWindow
 			Background:            call.Background,
+			BackgroundRule:        call.BackgroundRule,
 			BackgroundBound:       slices.Clone(call.BackgroundBound), // a copy, as the proxy's: the report shares no slice with the miss
 			Reason:                call.Reason,
 			Concurrent:            call.Concurrent,
@@ -2186,6 +2446,23 @@ func isPayloadDiffRow(f TestFailure) bool {
 // row belongs to a confirmed PASSED test (never for failed tests' payload
 // diffs, OBSOLETE tests, or sets whose results could not be read).
 func outgoingDiffTableWarnMessage(rows []TestFailure, passedTests map[[2]string]bool, testRunResult bool, failedTestCount int) string {
+	hasUnmade, hasDrifted := false, false
+	for _, f := range rows {
+		if f.FailureReason == unmadeCallReason {
+			hasUnmade = true
+		} else {
+			hasDrifted = true
+		}
+	}
+	if hasUnmade && !hasDrifted {
+		if testRunResult {
+			return "Tests passed, but some recorded outgoing calls were not seen in their test window (an outgoing call made after the response is written is not attributable to this test's window)."
+		}
+		return "Some recorded outgoing calls were not seen in their test window (an outgoing call made after the response is written is not attributable to this test's window)."
+	}
+	if hasUnmade && hasDrifted && testRunResult {
+		return "Tests passed, but some outgoing calls differed from or were not seen against the recorded mocks."
+	}
 	if testRunResult {
 		return "Tests passed, but some outgoing calls did not match the recorded mocks."
 	}
@@ -2365,11 +2642,11 @@ func (tfs *TestFailureStore) PrintOutgoingDiffTable(w io.Writer, rows []TestFail
 	seen := map[diffKey]int{}
 	out := make([]diffRow, 0, len(rows))
 	for _, f := range rows {
-		if f.FailureReason != models.ErrMockNotFound {
+		if f.FailureReason != models.ErrMockNotFound && f.FailureReason != unmadeCallReason {
 			continue
 		}
 		r := f.MismatchReport
-		if r != nil && !r.CountsAgainstTest() {
+		if f.FailureReason == models.ErrMockNotFound && r != nil && !r.CountsAgainstTest() {
 			continue
 		}
 		testName := f.TestID
@@ -2378,7 +2655,9 @@ func (tfs *TestFailureStore) PrintOutgoingDiffTable(w io.Writer, rows []TestFail
 		}
 		callText, emptySummary := formatOutgoingCallText(r)
 		fieldsText := "no matching mock"
-		if r != nil {
+		if f.FailureReason == unmadeCallReason {
+			fieldsText = unmadeCallFieldsText
+		} else if r != nil {
 			fieldsText = summarizeChangedFields(r)
 		}
 		uncappedFields := strings.TrimSpace(sanitizeTableCell(fieldsText))

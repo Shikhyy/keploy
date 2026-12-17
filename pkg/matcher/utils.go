@@ -153,6 +153,7 @@ type noiseEntry struct {
 	// held with its id keys collapsed and is matched against the traversal
 	// key's collapsed form (noise_idkey.go).
 	idKeys bool
+	exact  bool
 }
 type noiseIndex struct {
 	entries []noiseEntry
@@ -167,12 +168,19 @@ func buildNoiseIndex(mp map[string][]string, logger *zap.Logger) noiseIndex {
 	}
 	out := noiseIndex{entries: make([]noiseEntry, 0, len(mp))}
 	for k, arr := range mp {
-		keyLower, idKeys := NoiseEntryKey(k)
+		name, exact := exactPath(k)
+		if !exact {
+			name = k
+		} else if name == "" {
+			continue
+		}
+		keyLower, idKeys := NoiseEntryKey(name)
 		out.entries = append(out.entries, noiseEntry{
 			keyLower: keyLower,
 			key:      k,
 			regexps:  compilePatterns(arr, logger),
 			idKeys:   idKeys,
+			exact:    exact,
 		})
 		out.idKeys = out.idKeys || idKeys
 	}
@@ -237,13 +245,20 @@ func (ni noiseIndex) lookup(keyLower string, idKeys bool) (regs []*regexp.Regexp
 	if idKeys && ni.idKeys {
 		collapsed = CollapseIDKeys(keyLower)
 	}
-	for _, e := range ni.entries {
+	var rule *noiseEntry
+	for i, e := range ni.entries {
 		key := keyLower
 		if e.idKeys {
 			if !idKeys {
 				continue
 			}
 			key = collapsed
+		}
+		if e.exact {
+			if rule == nil && exactCovers(key, e.keyLower) {
+				rule = &ni.entries[i]
+			}
+			continue
 		}
 		if e.typeStrict && provenswitch.On() {
 			// Under the proven switch a learned entry names exactly the field
@@ -252,13 +267,18 @@ func (ni noiseIndex) lookup(keyLower string, idKeys bool) (regs []*regexp.Regexp
 			// field whose name it happens to contain: "items[].id" in
 			// "items[].identifier".
 			if key == e.keyLower || strings.HasPrefix(key, e.keyLower+".") || strings.HasPrefix(key, e.keyLower+"[]") {
-				return e.regexps, true, true
+				e = eitherEntry(rule, e)
+				return e.regexps, true, e.typeStrict
 			}
 			continue
 		}
 		if strings.Contains(key, e.keyLower) {
+			e = eitherEntry(rule, e)
 			return e.regexps, true, e.typeStrict
 		}
+	}
+	if rule != nil {
+		return rule.regexps, true, rule.typeStrict
 	}
 	return nil, false, false
 }
@@ -363,6 +383,10 @@ func SplitNoise(noise map[string][]string, logger *zap.Logger) (bodyNoise map[st
 				continue
 			}
 			for _, name := range values {
+				if strings.TrimSpace(name) == "" || strings.Contains(name, "\x00") {
+					warnInvalidHeaderKey(logger, name)
+					continue
+				}
 				warnIfRegexShaped(logger, "header", name)
 				headerNoise[strings.ToLower(name)] = []string{}
 			}
@@ -375,20 +399,33 @@ func SplitNoise(noise map[string][]string, logger *zap.Logger) (bodyNoise map[st
 	// order the entry kept, and with it the verdict, changed from call to call.
 	bodyFrom, headerFrom := map[string]string{}, map[string]string{}
 	for field, regexArr := range noise {
-		parts := strings.Split(field, ".")
-		if len(parts) < 2 {
-			continue
-		}
 		var dst string
 		var from map[string]string
 		var out map[string][]string
-		switch strings.ToLower(parts[0]) {
-		case "body":
-			dst, from, out = strings.ToLower(strings.Join(parts[1:], ".")), bodyFrom, bodyNoise
-		case "header":
-			dst, from, out = strings.ToLower(parts[len(parts)-1]), headerFrom, headerNoise
-		default:
-			continue
+		if name, ok := ParseExactHeaderNoiseKey(field); ok {
+			dst, from, out = ExactKey(name), headerFrom, headerNoise
+		} else {
+			parts := strings.Split(field, ".")
+			if len(parts) < 2 {
+				continue
+			}
+			switch strings.ToLower(parts[0]) {
+			case "body":
+				dst, from, out = strings.ToLower(strings.Join(parts[1:], ".")), bodyFrom, bodyNoise
+			case "header":
+				if strings.Contains(field, "\x00") {
+					warnInvalidHeaderKey(logger, field)
+					continue
+				}
+				dst = strings.ToLower(parts[len(parts)-1])
+				if strings.TrimSpace(dst) == "" {
+					warnInvalidHeaderKey(logger, field)
+					continue
+				}
+				from, out = headerFrom, headerNoise
+			default:
+				continue
+			}
 		}
 		if won, ok := from[dst]; ok && won < field {
 			continue
@@ -414,6 +451,23 @@ var regexShapedTokens = []string{".*", ".+", `\d`, `\w`, `\s`, "[0-9", "[a-z", "
 // and twice per case on the failure-assessment path — so warning unconditionally
 // would emit one line per case and bury the actual failures.
 var warnedRegexShaped sync.Map
+
+// warnedInvalidHeaderKey dedupes the warning below for the reason
+// warnedRegexShaped dedupes its own.
+var warnedInvalidHeaderKey sync.Map
+
+// warnInvalidHeaderKey says, once for each key, that a header noise entry names
+// no header (its name is blank, ends in a dot, or holds a NUL byte) and excuses
+// nothing.
+func warnInvalidHeaderKey(logger *zap.Logger, key string) {
+	if logger == nil {
+		return
+	}
+	if _, seen := warnedInvalidHeaderKey.LoadOrStore(key, struct{}{}); seen {
+		return
+	}
+	logger.Warn("ignoring invalid header noise key", zap.String("key", key))
+}
 
 // containsWildcard reports whether a sectioned noise list is the documented
 // "ignore everything" wildcard.
@@ -1205,6 +1259,12 @@ func canonicalJSONNumber(v interface{}) (string, bool) {
 		return normalizeDecimalNumber(strconv.FormatUint(x, 10))
 	}
 	return "", false
+}
+
+// EqualJSONNumbers reports whether two JSON numbers represent the exact same
+// decimal value without float64 precision loss.
+func EqualJSONNumbers(e, a interface{}) bool {
+	return equalJSONNumbers(e, a)
 }
 
 func equalJSONNumbers(e, a interface{}) bool {
@@ -2363,24 +2423,11 @@ func lowerHeaderNoise(noise map[string][]string) map[string][]string {
 // the keys as an ordered slice via a different helper — SubstringKeyMatch
 // does not accept one today.
 func SubstringKeyMatch(s string, mp map[string][]string) ([]string, bool) {
-	sLower := strings.ToLower(s)
-	// Ranging a map picks an arbitrary winner when several keys match, so two
-	// runs of the same suite could disagree on whether a header is noisy.
-	// Resolve most-specific first — longest key, ties lexicographic — the same
-	// precedence buildNoiseIndex uses.
-	best, found := "", false
-	for key := range mp {
-		if !strings.Contains(sLower, strings.ToLower(key)) {
-			continue
-		}
-		if !found || len(key) > len(best) || (len(key) == len(best) && key < best) {
-			best, found = key, true
-		}
-	}
-	if !found {
+	_, patterns, ok := HeaderNoiseEntry(s, mp)
+	if !ok {
 		return []string{}, false
 	}
-	return mp[best], true
+	return patterns, true
 }
 
 // func CheckStringExist(s string, mp map[string][]string) ([]string, bool) {
