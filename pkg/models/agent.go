@@ -18,6 +18,11 @@ type OutgoingReq struct {
 	// connection's supervisor.Session, whose 640 B size class has no room
 	// left (TestASessionStaysInThe640ByteSizeClass).
 	TestSet TestSetSession `json:"testSet"`
+	// EnvRewrites carries admission-rewritten environment variable pairs for
+	// auto-replay mock matching. Travels beside OutgoingOptions (never in them,
+	// keeping supervisor.Session in its 640 B size class) with omitempty so
+	// older agents ignore it and older clients omit it.
+	EnvRewrites []EnvRewrite `json:"envRewrites,omitempty"`
 }
 
 // TestSetSession names the test set a session of keploy test's serves, and
@@ -722,6 +727,19 @@ type MockStats struct {
 	Loaded   int `json:"loaded"`
 	Consumed int `json:"consumed"`
 	Missed   int `json:"missed"`
+	// InFlight is the number of outbound dependency calls currently in flight
+	// in the proxy when this snapshot was read. Only populated when
+	// InFlightCounted is true; zero when InFlightCounted is false means
+	// in-flight calls are not tracked, not that none are in flight.
+	InFlight int `json:"inFlight,omitempty"`
+	// ActivityCounted says this agent populates Consumed and Missed on
+	// /agent/mock/stats. False from an older agent that reports Loaded only.
+	ActivityCounted bool `json:"activityCounted,omitempty"`
+	// InFlightCounted says this agent tracks in-flight outbound calls and
+	// populates InFlight on /agent/mock/stats. False when the proxy does not
+	// retain accepted connections for in-flight tracking (for example, default
+	// replay with KEPLOY_PROVEN unset and settle-reads off).
+	InFlightCounted bool `json:"inFlightCounted,omitempty"`
 	// SeriesCounted says the agent counts the calls in tests each series of
 	// a declared rule (ScopeTableReq.Series) answered past its recorded
 	// count, in SeriesRepeats. False from an agent that does not: its
@@ -780,6 +798,68 @@ type MockStreamHeader struct {
 	UnfilteredCount int `json:"unfilteredCount"`
 }
 
+// StoreMocksProtocolHeader is advertised on GET /agent/health to negotiate
+// chunked, resumable mock uploads. Clients fall back to legacy single-stream
+// POST /agent/storemocks when an older agent omits this header.
+const (
+	StoreMocksProtocolHeader    = "X-Keploy-StoreMocks-Protocol"
+	StoreMocksProtocolBatchedV1 = "batched-v1"
+)
+
+// AgentProxyPortHeader and AgentDNSPortHeader report the proxy TCP port and
+// DNS TCP/UDP port the agent actually bound on GET /agent/health. Because the
+// agent binds and holds these sockets itself and moves off a taken port
+// atomically, the CLI learns the final ports from the health response without
+// ever probing and releasing ports ahead of time.
+const (
+	AgentProxyPortHeader = "X-Keploy-Proxy-Port"
+	AgentDNSPortHeader   = "X-Keploy-DNS-Port"
+	// AgentNoCAHeader is returned with 204 No Content on GET /ca when the
+	// agent is recording TLS via an in-process no-CA capture tap (zero MITM
+	// CA generated or installed).
+	AgentNoCAHeader = "X-Keploy-No-CA"
+	// AgentSkipJavaTrustStoreHeader is returned with 200 OK on GET /ca when
+	// the agent uses an in-process tap for JVM TLS during record mode while
+	// still serving its ephemeral in-memory CA for env-trusting runtimes
+	// (Node.js, Python, Go, Cargo). The native client skips creating a per-run
+	// Java truststore and leaves JAVA_TOOL_OPTIONS untouched for trust.
+	AgentSkipJavaTrustStoreHeader = "X-Keploy-Skip-Java-TrustStore"
+)
+
+// StoreMocksBeginReq opens a staged batched mock upload session on the agent.
+type StoreMocksBeginReq struct {
+	FilteredCount   int    `json:"filteredCount"`
+	UnfilteredCount int    `json:"unfilteredCount"`
+	AppID           uint64 `json:"appId,omitempty"`
+}
+
+// StoreMocksBeginResp is the agent's JSON reply to POST /agent/storemocks/begin.
+// Fields are declared explicitly (rather than embedding AgentResp) so
+// AgentResp's custom UnmarshalJSON does not swallow StagingID.
+type StoreMocksBeginResp struct {
+	ErrorMsg  string `json:"error,omitempty"`
+	IsSuccess bool   `json:"isSuccess"`
+	StagingID string `json:"stagingId,omitempty"`
+}
+
+// MockBatchHeader is the first gob value on a POST /agent/storemocks/batch
+// body, identifying the batch sequence number and how many gob Mock frames
+// follow it.
+type MockBatchHeader struct {
+	Seq   int
+	Count int
+}
+
+// StoreMocksBatchResp is the agent's JSON reply to POST /agent/storemocks/batch.
+type StoreMocksBatchResp struct {
+	ErrorMsg    string `json:"error,omitempty"`
+	IsSuccess   bool   `json:"isSuccess"`
+	StagingID   string `json:"stagingId,omitempty"`
+	Seq         int    `json:"seq"`
+	ExpectedSeq int    `json:"expectedSeq,omitempty"`
+	Ingested    int    `json:"ingested,omitempty"`
+}
+
 type MockFilterParams struct {
 	AfterTime time.Time `json:"afterTime,omitempty"`
 	// ExactMapping makes MockMapping the test's whole recording even when
@@ -821,6 +901,16 @@ type MockFilterParams struct {
 	// is served differently for it. Empty: the set has none, and every miss
 	// stays its test's.
 	BackgroundMocks []string `json:"backgroundMocks,omitempty"`
+	// DeriveBackgroundFromWindows, when true alongside empty BackgroundMocks
+	// and non-empty RecordedWindows (outside ExactStaging), tells the agent to
+	// derive outside-window recordings from RecordedWindows via
+	// DeriveWindowMappings as the set's background recordings. Set explicitly
+	// by the replayer only when mappings.yaml does not exist (GetMapping
+	// returned nil, nil) and no CLI exact plan was built — for example round-1
+	// DaemonSet auto-replay before mappings.yaml is written. False when an
+	// explicit mappings.yaml exists (even with empty worker:/startup:) or
+	// under an exact plan, so explicit files are never overridden.
+	DeriveBackgroundFromWindows bool `json:"deriveBackgroundFromWindows,omitempty"`
 	// StartupMocks names, of BackgroundMocks, the set's plain startup:
 	// mocks (BackgroundRecording.Startup): made before the first test and
 	// covered by no declared rule. Under the proven switch alone: keploy
@@ -833,6 +923,12 @@ type MockFilterParams struct {
 	// entry names exactly. Empty: every background recording is the
 	// background's in a test's window too, as before.
 	StartupMocks []string `json:"startupMocks,omitempty"`
+	// WorkerRuleMocks names the set's Mapping.Worker entries marked by
+	// worker-mock rules (which BackgroundMocks excludes because they are
+	// served as session mocks in non-proven mode). Sent on the staging call
+	// only so MockManager knows the complete explicit Mapping.Worker +
+	// Mapping.Startup name set for the Pass-1 guarded absent-header fallback.
+	WorkerRuleMocks []string `json:"workerRuleMocks,omitempty"`
 	// SessionCalls hands the agent, on the staging call under the proven
 	// switch, the session calls the client declares (DeclaredSessionCalls):
 	// it installs them before it marks or stages the set's recordings. nil
@@ -941,6 +1037,61 @@ type MockFilterParams struct {
 	// LearnEnded (the learn step would read learned recordings as recorded).
 	// nil on every other filter.
 	Learned []MockState `json:"learned,omitempty"`
+
+	// AbsentPropagatedHeaders maps lowercased header names to the open test's
+	// normalized incoming request header value for propagated headers eligible
+	// for absent-header excusal when a customer -javaagent was dropped.
+	// Only valid on filters that open a test (BeginsTestVariables == true);
+	// refused with 422 on staging or pool calls.
+	AbsentPropagatedHeaders map[string]string `json:"absentPropagatedHeaders,omitempty"`
+
+	// AbsentHopMintedHeaders maps lowercased header names to the open test's
+	// normalized recorded response header value for hop-minted headers eligible
+	// for value-checked absent-header excusal.
+	// Only valid on filters that open a test (BeginsTestVariables == true);
+	// refused with 422 on staging or pool calls.
+	AbsentHopMintedHeaders map[string]string `json:"absentHopMintedHeaders,omitempty"`
+
+	// AbsentMintedAgentKeys lists lowercased header names eligible for key-only
+	// absent-header excusal (dropped-agent catalog or record-time universal
+	// outgoing minted agent keys). Protected headers (IsProtectedAbsentHeader)
+	// are always refused fail-closed.
+	// Only valid on filters that open a test (BeginsTestVariables == true);
+	// refused with 422 on staging or pool calls.
+	AbsentMintedAgentKeys []string `json:"absentMintedAgentKeys,omitempty"`
+
+	// OpenTestID identifies the test case opened by this filter (used to
+	// attribute per-test absent-header-name excusals in MockManager without
+	// relying on cumulative consumed-mock state).
+	OpenTestID string `json:"openTestId,omitempty"`
+
+	// ExcusedAbsentHeaderNames lists lowercased outgoing header names excused
+	// for absence during the currently open test only (evaluated after Rule 1
+	// and envrewrite; Rule 1/2/3 refusals are final). Names refused by the
+	// registered AbsentHeaderNamePolicy (AllowsAbsentHeaderName, which refuses
+	// every name fail-closed when unset) are dropped with a warning at the
+	// agent route and are always refused fail-closed by MockManager.
+	// Only valid on filters that open a test (BeginsTestVariables == true);
+	// refused with 422 on staging or pool calls.
+	ExcusedAbsentHeaderNames []string `json:"excusedAbsentHeaderNames,omitempty"`
+
+	// TolerateAbsentHeaderKeys opts the currently open test into the Pass-1
+	// guarded absent-header-key fallback tier in lax mode (off by default).
+	// Never applies in KEPLOY_PROVEN=1, Pass 2 (ModeVerification), or when no
+	// test is open. Only valid on filters that open a test
+	// (BeginsTestVariables == true); refused with 422 on staging or pool calls.
+	TolerateAbsentHeaderKeys bool `json:"tolerateAbsentHeaderKeys,omitempty" yaml:"tolerateAbsentHeaderKeys,omitempty"`
+}
+
+// HasAbsentAgentHeaders reports whether p carries any absent agent-header
+// excusal rules (propagated, hop-minted, minted agent keys, per-test excused
+// absent header names, or Pass-1 absent-header-key tolerance).
+func (p MockFilterParams) HasAbsentAgentHeaders() bool {
+	return len(p.AbsentPropagatedHeaders) > 0 ||
+		len(p.AbsentHopMintedHeaders) > 0 ||
+		len(p.AbsentMintedAgentKeys) > 0 ||
+		len(p.ExcusedAbsentHeaderNames) > 0 ||
+		p.TolerateAbsentHeaderKeys
 }
 
 // TestRequest is a keploy test case's own request, as the filter that opens
@@ -964,6 +1115,11 @@ type TestRequest struct {
 	// Zero where the recording holds none, or from a keploy older than its
 	// agent: the windows then start at each call's previous call alone.
 	RecordedAt time.Time `json:"recordedAt,omitzero"`
+	// RawFormBody carries HTTPReq.RawFormBody for the recorded request: true
+	// when an exact "application/x-www-form-urlencoded" recording was captured
+	// raw on the wire, false for legacy pre-decoded recordings and non-exact-CT
+	// requests.
+	RawFormBody bool `json:"rawFormBody,omitempty"`
 }
 
 // TestRequestPart is one part of a test case's request, as recorded and as
@@ -1222,6 +1378,43 @@ const (
 	TestRequestRead       = "read"
 )
 
+// AbsentPropagatedHeadersAckHeader is the /updatemockparams response header in
+// which an agent acknowledges that it enforces MockFilterParams.AbsentPropagatedHeaders
+// (installing it on test-opening calls and clearing it on staging/pool calls).
+// An older agent omits this header; when the client sent a non-empty map and
+// receives no ack, it surfaces AbsentHeadersNotApplied on the TestReport.
+const (
+	AbsentPropagatedHeadersAckHeader  = "X-Keploy-Absent-Propagated-Headers"
+	AbsentPropagatedHeadersAckApplied = "applied"
+)
+
+// AbsentHeaderNamesAckHeader is the /updatemockparams response header in which
+// an agent advertises support for MockFilterParams.ExcusedAbsentHeaderNames and
+// the requestheader absent-name bucket. Set on every filter ack; an older agent
+// omits it, causing the client to set TestReport.AbsentHeaderNamesUnsupported.
+const (
+	AbsentHeaderNamesAckHeader = "X-Keploy-Absent-Header-Names"
+	AbsentHeaderNamesAckV1     = "v1"
+)
+
+// TolerateAbsentHeaderKeysAckHeader is the /updatemockparams response header in
+// which an agent advertises that it understands
+// MockFilterParams.TolerateAbsentHeaderKeys (the Pass-1 guarded absent-header-key
+// fallback tier). It is a capability acknowledgement set on every accepted filter
+// ack — including filters that do not set the flag and agents running with
+// KEPLOY_PROVEN=1 (which forces tolerance off). Callers must treat it as
+// "agent understands the field", never as "tolerance was applied".
+const (
+	TolerateAbsentHeaderKeysAckHeader = "X-Keploy-Tolerate-Absent-Header-Keys"
+	TolerateAbsentHeaderKeysAckV1     = "v1"
+)
+
+// ExcusedAbsentHeadersResp is the response body of
+// GET /agent/excusedabsentheaders.
+type ExcusedAbsentHeadersResp struct {
+	Headers []ExcusedAbsentHeader `json:"headers,omitempty"`
+}
+
 // ClientTestsReadHeader is the /mock response header in which an agent says,
 // answering a keploy mock session's MockOutgoing that turns its learn step on
 // (OutgoingOptions.Learn, under the proven switch), that the learn step reads
@@ -1339,11 +1532,27 @@ type BeforeSimulateRequest struct {
 	// case's recording lists: its request runs on the real clock, not at
 	// TimeStamp (design v14 §3.4, F3).
 	Real []string `json:"real,omitempty"`
+	// Reanchor asks the agent to re-set the clock for the same in-flight test
+	// case immediately before its request is written on the connection when
+	// real time elapsed between BeforeSimulate and request write exceeded the
+	// send-window bound.
+	Reanchor bool `json:"reanchor,omitempty"`
+}
+
+// BeforeSimulateResponse is returned by /hooks/before-simulate when Reanchor
+// is true. Callers fail closed: only an explicit Reanchored=true response
+// resets the freeze-to-send lag origin.
+type BeforeSimulateResponse struct {
+	Reanchored bool `json:"reanchored"`
 }
 
 type AfterSimulateRequest struct {
 	TestSetID    string `json:"testSetID"`
 	TestCaseName string `json:"testCaseName"`
+	// SendLagNS is the measured real elapsed time in nanoseconds between the
+	// final clock set (BeforeSimulate or its Reanchor) and the request write
+	// (httptrace GotConn or gRPC stream open). Zero when not measured.
+	SendLagNS int64 `json:"sendLagNs,omitempty"`
 }
 
 type BeforeTestRunReq struct {
@@ -1463,7 +1672,10 @@ type AgentBacklog struct {
 // the agent end that recording's frame streams (test cases, mocks, mappings),
 // named by their token (?token=, StreamEndTokenHeader): each puts on the
 // stream what it still has, then its end marker (StreamEndKind,
-// TestMockMapping.StreamEnd, a "stream-end" part), and ends.
+// TestMockMapping.StreamEnd, a "stream-end" part), and ends. The agent also
+// writes the same end marker when its HTTP server shuts down while an unheld
+// frame stream is open; clients distinguish a requested end from an unasked
+// agent stop via their recording token.
 const StreamEndPath = "/record/end"
 
 // StreamEndTokenHeader carries, on each frame stream's request, the token of
@@ -1488,12 +1700,13 @@ func StreamEndToken(ctx context.Context) string {
 }
 
 // StreamEndKind is the kind of the marker that ends an agent's mock stream
-// (StreamEndPath): a control frame, no mock, never recorded, and no
-// dependency kind (mock.go's kinds).
+// (on StreamEndPath or when the agent server drains at shutdown): a control
+// frame, no mock, never recorded, and no dependency kind (mock.go's kinds).
 const StreamEndKind Kind = "KeployStreamEnd"
 
 // StreamEndPart is the form name of the multipart part that ends an agent's
-// test-case stream (StreamEndPath). Its body is the session's StreamEndSummary.
+// test-case stream (on StreamEndPath or at server shutdown). Its body is the
+// session's StreamEndSummary.
 const StreamEndPart = "stream-end"
 
 // NotRecordedPart is the form name of a multipart part of an agent's
@@ -1531,7 +1744,13 @@ type NotRecordedCall struct {
 // compose, which can drop its last lines as the stack stops: the client tears
 // the stack down once its drains end at the markers.
 type StreamEndSummary struct {
-	TestCasesSent       int `json:"tcs_sent_to_cli"`
+	TestCasesSent int `json:"tcs_sent_to_cli"`
+	// TestCasesSuppressed counts test cases suppressed on the stream
+	// (pressure/orphan overlap, capacity-dropped mock, or inverted
+	// response-before-request timestamps) plus capture-level inverted-window
+	// drops (InvertedResponseBeforeRequest). Other capture-level skips
+	// (such as over-size-limit, pressure-paused, and left-out-in-flight) are
+	// reported in their own fields rather than here.
 	TestCasesSuppressed int `json:"tcs_suppressed_total"`
 	// LeftOutInFlight: test cases left out because each stayed in flight
 	// while mocks it may have made had to be let go.
@@ -1566,7 +1785,18 @@ type StreamEndSummary struct {
 	// recorded as test cases because each was over keploy's size limit for
 	// a test case.
 	NotRecordedOverSizeLimit OverSizeSkipSummary `json:"not_recorded_over_size_limit,omitzero"`
+	// InvertedResponseBeforeRequest: test cases whose response timestamp
+	// preceded their request timestamp and were left out fail-closed.
+	InvertedResponseBeforeRequest uint64 `json:"tcs_response_dated_before_request,omitempty"`
 }
+
+// InvertedLeftOutSaid is what the agent's summary and its client say of test
+// cases left out fail-closed because their response timestamp preceded their
+// request timestamp.
+const InvertedLeftOutSaid = "the keploy agent left some test cases out fail-closed: their response timestamp preceded their request timestamp"
+
+// InvertedLeftOutNextStep is what the user can do when InvertedLeftOutSaid fires.
+const InvertedLeftOutNextStep = "affected test cases were left out rather than saved without guaranteed mocks; re-run with --debug to inspect per-test timestamps, protocol, and ingress clock origin, and check agent logs for capture ring-buffer drops or stream desyncs"
 
 // OverSizeLimitSaid is what the agent's summary and its client say of the
 // requests a session did not record as test cases because each was over

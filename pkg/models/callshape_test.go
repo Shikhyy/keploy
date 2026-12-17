@@ -184,6 +184,15 @@ func TestCallShape(t *testing.T) {
 		{"MongoDB, the legacy command collection", "MongoDB", "isMaster on $cmd", "isMaster on $cmd"},
 		{"MongoDB, a cursor's number", "MongoDB", "getMore on 8723648723", "getMore on {}"},
 		{"MongoDB, what else a summary holds is left out", "MongoDB", "find on users where alice", "find on users"},
+		{"MongoDB, recorder OP_MSG command and namespace", "MongoDB", "OP_MSG insert app.users", "insert on app.users"},
+		{"MongoDB, recorder OP_QUERY command and namespace", "MongoDB", "OP_QUERY find app.users", "find on app.users"},
+		{"MongoDB, recorder OP_MSG tenant namespace shaped", "MongoDB", "OP_MSG find tenant_42.users", "find on {}.users"},
+		{"MongoDB, recorder OP_MSG non-collection command drops value", "MongoDB", "OP_MSG createUser db.alice", "createUser"},
+		{"MongoDB, recorder OP_QUERY $cmd preserved", "MongoDB", "OP_QUERY isMaster admin.$cmd", "isMaster on admin.$cmd"},
+		{"MongoDB, recorder OP_MSG document payload withheld", "MongoDB", `OP_MSG saslStart {"payload":"SECRET"}`, "saslStart"},
+		{"MongoDB, recorder OP_MSG insert document withheld", "MongoDB", `OP_MSG insert {"password":"SECRET"}`, "insert"},
+		{"MongoDB, recorder OP_MSG command without namespace", "MongoDB", "OP_MSG ping", "ping"},
+		{"MongoDB, bare OP_MSG opcode", "MongoDB", "OP_MSG", "OP_MSG"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -308,6 +317,9 @@ func TestMockURLShape(t *testing.T) {
 		{"a path that starts //, read as a place reads it", mock("//orders/kqzxwv", MockVariables{"orderId": {Use: []string{"url.path[2]"}}}), "//orders/{}"},
 		{"an encoded slash before a place", mock("http://store/files/a%2Fb/kqzxwv", MockVariables{"orderId": {Use: []string{"url.path[2]"}}}), "store/files/{}/{}"},
 		{"a relative URL, counted as a place counts it", mock("orders/kqzxwv", MockVariables{"orderId": {Use: []string{"url.path[1]"}}}), "orders/{}"},
+		{"HTTP/2 with authority and query", &Mock{Kind: HTTP2, Spec: MockSpec{HTTP2Req: &HTTP2Req{Method: "GET", Authority: "config.internal:8443", URL: "/v1/buckets/app?watch=true&token=supersecret123"}}}, "config.internal:8443/v1/buckets/app?watch={}&token={}"},
+		{"HTTP/2 fault with path only", &Mock{Kind: HTTP2Fault, Spec: MockSpec{HTTP2Req: &HTTP2Req{Method: "GET", URL: "/v1/items/507f1f77bcf86cd799439011?token=supersecret123"}}}, "/v1/items/{}?token={}"},
+		{"HTTP/2 with invalid URL", &Mock{Kind: HTTP2, Spec: MockSpec{HTTP2Req: &HTTP2Req{Method: "GET", Authority: "config.internal:8443", URL: "/bad%zz?token=supersecret123"}}}, "{}"},
 		{"no HTTP request", &Mock{Kind: HTTP}, ""},
 		{"no mock", nil, ""},
 	}

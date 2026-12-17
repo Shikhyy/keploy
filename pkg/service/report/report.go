@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,6 +23,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
+	"go.keploy.io/server/v3/utils/log"
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 )
@@ -55,8 +57,17 @@ func New(logger *zap.Logger, cfg *config.Config, reportDB ReportDB, testDB TestD
 		reportDB: reportDB,
 		testDB:   testDB,
 	}
-	// 1MB buffered writer
-	r.out = bufio.NewWriterSize(os.Stdout, 1<<20)
+	// 1MB buffered writer. Suppressed only when the caller (the enterprise
+	// CLI's cloud replay) has raised the global log level above Info.
+	// The OSS CLI and CI keep InfoLevel, so their report output stays.
+	// Every output path writes through r.out, the machine formats too
+	// (--format junit/ndjson, --json): a caller that raises the level before
+	// building a Report gets none of them. `keploy report` never does.
+	out := io.Writer(os.Stdout)
+	if log.IsQuietMode() {
+		out = io.Discard
+	}
+	r.out = bufio.NewWriterSize(out, 1<<20)
 	// Reuse one pretty printer
 	pr := pp.New()
 	pr.WithLineInfo = false
@@ -468,6 +479,16 @@ func (r *Report) printSummary(reports map[string]*models.TestReport) error {
 		return fmt.Errorf("failed to print the skipped tests in printSummary: %w", err)
 	}
 
+	names := make([]string, len(rows))
+	for i, rrow := range rows {
+		names[i] = rrow.name
+	}
+	if absentBlock := absentPropagatedHeadersBlock(names, reports); absentBlock != "" {
+		if _, err := r.out.WriteString(absentBlock); err != nil {
+			return fmt.Errorf("failed to print absent propagated header summary in printSummary: %w", err)
+		}
+	}
+
 	fmt.Fprintln(r.out, "<=========================================>")
 	err := r.out.Flush()
 	if err != nil {
@@ -508,6 +529,57 @@ func skippedTestsBlock(heading string, tests []skippedTest) string {
 		fmt.Fprintf(&b, "\t- %s/%s: %s\n", q.set, q.test, models.SkipReasonOneLine(q.reason))
 	}
 	return b.String()
+}
+
+// absentPropagatedHeadersBlock renders dropped-agent and absent propagated
+// header excusal notices for test sets that carry any such fields; returns ""
+// when none do so legacy report summaries stay byte-identical.
+func absentPropagatedHeadersBlock(names []string, reports map[string]*models.TestReport) string {
+	var b strings.Builder
+	for _, name := range names {
+		rep := reports[name]
+		if rep == nil {
+			continue
+		}
+		if len(rep.DroppedJavaAgents) == 0 && len(rep.ExcusedAbsentHeaders) == 0 &&
+			rep.AbsentHeadersNotApplied == "" && rep.AbsentHeadersNotExcusedReason == "" {
+			continue
+		}
+		if b.Len() == 0 {
+			b.WriteString("\nPROPAGATED HEADER EXCUSAL:\n")
+		}
+		fmt.Fprintf(&b, "\t%s:\n", name)
+		if len(rep.DroppedJavaAgents) > 0 {
+			fmt.Fprintf(&b, "\t  Dropped Java agent(s): %s\n", strings.Join(rep.DroppedJavaAgents, ", "))
+		}
+		if len(rep.ExcusedAbsentHeaders) > 0 {
+			parts := make([]string, len(rep.ExcusedAbsentHeaders))
+			for i, h := range rep.ExcusedAbsentHeaders {
+				parts[i] = formatExcusedAbsentHeader(h)
+			}
+			fmt.Fprintf(&b, "\t  Excused absent headers: %s\n", strings.Join(parts, ", "))
+		}
+		if rep.AbsentHeadersNotApplied != "" {
+			fmt.Fprintf(&b, "\t  Notice: %s\n", rep.AbsentHeadersNotApplied)
+		}
+		if rep.AbsentHeadersNotExcusedReason != "" {
+			fmt.Fprintf(&b, "\t  Note: %s\n", rep.AbsentHeadersNotExcusedReason)
+		}
+	}
+	return b.String()
+}
+
+func formatExcusedAbsentHeader(h models.ExcusedAbsentHeaderSummary) string {
+	switch {
+	case h.Rule != "" && h.Reason != "":
+		return fmt.Sprintf("%s (%d call(s); rule=%s: %s)", h.Name, h.Calls, h.Rule, h.Reason)
+	case h.Rule != "":
+		return fmt.Sprintf("%s (%d call(s); rule=%s)", h.Name, h.Calls, h.Rule)
+	case h.Reason != "":
+		return fmt.Sprintf("%s (%d call(s); %s)", h.Name, h.Calls, h.Reason)
+	default:
+		return fmt.Sprintf("%s (%d call(s))", h.Name, h.Calls)
+	}
 }
 
 // skippedTests are the IGNORED tests of the reports that carry a skip reason,
@@ -1187,7 +1259,7 @@ func (r *Report) renderSingleFailedTest(_ context.Context, sb *strings.Builder, 
 	sb.WriteString("=== CHANGES WITHIN THE RESPONSE BODY ===\n")
 
 	// Body size comparison (when body was skipped during recording)
-	if test.Result.BodySizeResult.Expected != 0 || test.Result.BodySizeResult.Actual != 0 {
+	if !test.Result.BodySizeResult.IsZero() {
 		if !test.Result.BodySizeResult.Normal {
 			sb.WriteString(fmt.Sprintf("Body Size Mismatch:\n  Expected: %d bytes\n  Actual:   %d bytes\n\n",
 				test.Result.BodySizeResult.Expected, test.Result.BodySizeResult.Actual))
@@ -1249,15 +1321,22 @@ func (r *Report) renderSingleFailedTest(_ context.Context, sb *strings.Builder, 
 // vocabulary, so the rendered output doubles as copy-paste material for
 // test.globalNoise / spec.assertions.noise.
 //
-// A background miss (models.UnmatchedCall.Background: the same request as one
-// of the set's background recordings, which counts against no test) is listed
-// apart, after the test's own, with how many there were: never under the
-// "likely root cause" heading, which it is not.
+// A background miss (models.UnmatchedCall.Background, which counts against no
+// test) is listed apart, after the test's own, with how many there were: never
+// under the "likely root cause" heading, which it is not. Misses matched
+// against a recorded background mock (BackgroundRule == "") and misses
+// classified by a declared keploy.yml mock.rules entry (BackgroundRule != "")
+// are rendered apart so a 0-recording declared hit is never described as
+// matching a recording in mappings.yaml.
 func renderUnmatchedCalls(sb *strings.Builder, test models.TestResult) {
-	var own, background []models.UnmatchedCall
+	var own, recordedBg, declaredBg []models.UnmatchedCall
 	for _, uc := range test.FailureInfo.UnmatchedCalls {
 		if uc.Background {
-			background = append(background, uc)
+			if uc.BackgroundRule != "" {
+				declaredBg = append(declaredBg, uc)
+			} else {
+				recordedBg = append(recordedBg, uc)
+			}
 			continue
 		}
 		own = append(own, uc)
@@ -1266,11 +1345,18 @@ func renderUnmatchedCalls(sb *strings.Builder, test models.TestResult) {
 		sb.WriteString("=== OUTGOING CALLS WITH NO MATCHING MOCK (likely root cause) ===\n")
 		renderMissList(sb, own)
 	}
-	if len(background) > 0 {
-		fmt.Fprintf(sb, "=== %d BACKGROUND CALL(S) WITH NO MATCHING MOCK (count against no test) ===\n", len(background))
+	if len(recordedBg) > 0 {
+		fmt.Fprintf(sb, "=== %d BACKGROUND CALL(S) WITH NO MATCHING MOCK (count against no test) ===\n", len(recordedBg))
 		sb.WriteString("  each is the same request as a recording of the set's background (mappings.yaml worker: or startup:), made once more than one was left to answer it\n")
-		renderBackgroundBound(sb, background)
-		renderMissList(sb, background)
+		renderBackgroundBound(sb, recordedBg)
+		renderMissList(sb, recordedBg)
+	}
+	if len(declaredBg) > 0 {
+		fmt.Fprintf(sb, "=== %d DECLARED BACKGROUND CALL(S) WITH NO MATCHING MOCK (count against no test) ===\n", len(declaredBg))
+		for _, uc := range declaredBg {
+			fmt.Fprintf(sb, "  %s: classified by keploy.yml mock.rules %s (kind: background; no recording answered it)\n", uc.ActualSummary, uc.BackgroundRule)
+		}
+		renderMissList(sb, declaredBg)
 	}
 }
 
@@ -1576,16 +1662,17 @@ func notJudgedLines(test models.TestResult) string {
 
 // addStatusCodeDiffs adds status code differences to the diff printer
 func (r *Report) addStatusCodeDiffs(test models.TestResult, logDiffs *matcherUtils.DiffsPrinter) error {
-	if !test.Result.StatusCode.Normal {
-		logDiffs.PushStatusDiff(
-			fmt.Sprint(test.Result.StatusCode.Expected),
-			fmt.Sprint(test.Result.StatusCode.Actual),
-		)
+	if statusChangeShown(test) {
+		// As the compact table and JUnit show it (statusTexts).
+		expected, actual := statusTexts(test)
+		logDiffs.PushStatusDiff(expected, actual)
 	}
 	return nil
 }
 
-// addHeaderDiffs adds header differences to the diff printer
+// addHeaderDiffs adds header differences to the diff printer: an answer's
+// headers, and a gRPC answer's trailers (grpc-message among them), named
+// "trailer <name>" so the two blocks cannot be confused.
 func (r *Report) addHeaderDiffs(test models.TestResult, logDiffs *matcherUtils.DiffsPrinter) error {
 	for _, headerResult := range test.Result.HeadersResult {
 		if !headerResult.Normal {
@@ -1594,13 +1681,22 @@ func (r *Report) addHeaderDiffs(test models.TestResult, logDiffs *matcherUtils.D
 			logDiffs.PushHeaderDiff(expectedValue, actualValue, headerResult.Actual.Key, nil)
 		}
 	}
+	for _, tr := range test.Result.TrailerResult {
+		if !tr.Normal {
+			key := tr.Expected.Key
+			if key == "" {
+				key = tr.Actual.Key
+			}
+			logDiffs.PushHeaderDiff(strings.Join(tr.Expected.Value, ", "), strings.Join(tr.Actual.Value, ", "), "trailer "+key, nil)
+		}
+	}
 	return nil
 }
 
 // addBodyDiffs adds body differences to the diff printer
 func (r *Report) addBodyDiffs(_ context.Context, test models.TestResult, logDiffs *matcherUtils.DiffsPrinter) error {
 	// Handle body size comparison result (when body was skipped during recording)
-	if test.Result.BodySizeResult.Expected != 0 || test.Result.BodySizeResult.Actual != 0 {
+	if !test.Result.BodySizeResult.IsZero() {
 		if !test.Result.BodySizeResult.Normal {
 			logDiffs.PushBodyDiff(
 				fmt.Sprintf("body_size: %d bytes", test.Result.BodySizeResult.Expected),
@@ -1626,9 +1722,11 @@ func (r *Report) addBodyDiffs(_ context.Context, test models.TestResult, logDiff
 // so no answer was compared. So is a test set refused whole, which is no
 // placeholder's refusal (wholeSetRefusal).
 func renderTemplateFailures(sb *strings.Builder, fs []models.TemplateFailure) {
-	var failed, refused, set []models.TemplateFailure
+	var failed, refused, set, tcRefused []models.TemplateFailure
 	for _, f := range fs {
 		switch {
+		case testCaseRefusalFailure(f):
+			tcRefused = append(tcRefused, f)
 		case wholeSetRefusal(f):
 			set = append(set, f)
 		case f.Refused:
@@ -1644,6 +1742,7 @@ func renderTemplateFailures(sb *strings.Builder, fs []models.TemplateFailure) {
 		{"=== TEMPLATE VARIABLES THE ANSWER DID NOT SATISFY ===", failed},
 		{"=== TEMPLATE PLACEHOLDERS REFUSED WHEN THE TEST SET LOADED (THE TEST CASE WAS NOT SENT) ===", refused},
 		{"=== TEST SET REFUSED WHEN IT LOADED (THE TEST CASE WAS NOT SENT) ===", set},
+		{"=== TEST CASE REFUSED BEFORE SEND (NOT SENT) ===", tcRefused},
 	} {
 		if len(s.fs) == 0 {
 			continue
@@ -1663,7 +1762,7 @@ func comparisonMatched(t models.TestResult) bool {
 	if !t.Result.StatusCode.Normal {
 		return false
 	}
-	if t.Result.BodySizeResult != (models.IntResult{}) && !t.Result.BodySizeResult.Normal {
+	if !t.Result.BodySizeResult.IsZero() && !t.Result.BodySizeResult.Normal {
 		return false
 	}
 	for _, h := range t.Result.HeadersResult {
@@ -1722,12 +1821,23 @@ func (r *Report) printDefaultBodyDiff(bodyResult models.BodyResult) error {
 
 // uncheckedLines is test's line for the background writes its window, or the
 // gap before it, answered by their kind, unchecked (models.UncheckedLine),
-// indented under its status and newline-ended; "" for a test with
-// none, as every report written without the proven switch has.
+// then a line for each read it answered from before a write the replay had
+// not made yet (models.BeforeWriteLines), each indented under its status and
+// newline-ended; "" for a test with none, as every report written without
+// the proven switch has.
 func uncheckedLines(test models.TestResult) string {
-	line := models.UncheckedLine(test.TestCaseID, test.Answers)
-	if line == "" {
-		return ""
+	var sb strings.Builder
+	if line := models.UncheckedLine(test.TestCaseID, test.Answers); line != "" {
+		sb.WriteString("  " + line + "\n")
 	}
-	return "  " + line + "\n"
+	for _, line := range models.BeforeWriteLines(test.TestCaseID, test.Answers) {
+		sb.WriteString("  " + line + "\n")
+	}
+	for _, line := range models.HeaderExcusedLines(test.TestCaseID, test.Answers) {
+		sb.WriteString("  " + line + "\n")
+	}
+	if line := models.ResponseEnvExcusedLine(test.TestCaseID, test.Result.EnvNoise); line != "" {
+		sb.WriteString("  " + line + "\n")
+	}
+	return sb.String()
 }

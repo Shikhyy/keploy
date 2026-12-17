@@ -62,6 +62,16 @@ func (r *AsyncRecorder) BeforeMockInsert(_ context.Context, info *MockContext) e
 		return nil
 	}
 	m := info.Mock
+	// A call still waiting for its answer when the recording stopped carries
+	// no complete response value: none at all, or only the head and any
+	// partial body received before the upstream went quiet (Fault.AfterHead).
+	// Leave it unstamped so it neither seeds a bogus epoch nor gets collapsed
+	// as a duplicate: with a lane configured the lane decides at replay
+	// (deferring distinct watches to the open-at-stop hold), and without one
+	// the fallback hold matches it.
+	if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
+		return nil
+	}
 	for _, lane := range r.lanes {
 		p := r.parsers[lane.BaseType()]
 		if p == nil {

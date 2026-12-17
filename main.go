@@ -22,9 +22,9 @@ import (
 	"go.keploy.io/server/v3/cli"
 	"go.keploy.io/server/v3/cli/provider"
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/engine"
-	userDb "go.keploy.io/server/v3/pkg/platform/yaml/configdb/user"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/log"
 	"go.uber.org/zap"
@@ -115,6 +115,18 @@ func start(ctx context.Context) {
 			}
 			utils.LogFile = nil
 		}
+	}()
+
+	// Run bpfsafety.GracefulShutdown before utils.MarkDetachDone (and before the
+	// log file closes above) whenever this process armed host-bpffs grace pins
+	// or registered tracing detach hooks. GracefulShutdown NEVER blocks exit:
+	// with host bpffs it leaves the grace dir for the >= 15m cross-process
+	// reaper and returns immediately.
+	defer func() {
+		if !bpfsafety.HasActiveWork() {
+			return
+		}
+		bpfsafety.GracefulShutdown(context.Background(), logger)
 	}()
 
 	// If KEPLOY_DEBUG_FILE is set and this run asked for its debug log
@@ -250,8 +262,11 @@ func start(ctx context.Context) {
 
 	defer func() {
 		if os.Getenv("KEPLOY_INDOCKER") != "true" {
-			if err := utils.DeleteFileIfExists(logger, "docker-compose-tmp.yaml"); err != nil {
-				return
+			_ = utils.DeleteFileIfExists(logger, "docker-compose-tmp.yaml")
+			if extras, err := filepath.Glob("docker-compose-tmp-[0-9]*.yaml"); err == nil {
+				for _, f := range extras {
+					_ = utils.DeleteFileIfExists(logger, f)
+				}
 			}
 		}
 	}()
@@ -275,18 +290,11 @@ func start(ctx context.Context) {
 	conf.APIServerURL = apiServerURI
 	conf.GitHubClientID = gitHubClientID
 
-	// Capture the full command used for test runs (to be stored in report)
+	// Capture the full command used for test runs (to be stored in report).
+	// InstallationID is resolved lazily in provider.GetService once flags
+	// (such as --disable-tele, --version, --help) have been evaluated so
+	// read-only invocations and Docker image builds never persist a shared ID.
 	conf.Test.CmdUsed = utils.GetFullCommandUsed()
-	userDb := userDb.New(logger, conf)
-	conf.InstallationID, err = userDb.GetInstallationID(ctx)
-	if err != nil {
-		errMsg := "failed to get installation id"
-		utils.LogError(logger, err, errMsg)
-		// Returned, not os.Exit(1): the run ends through its deferred calls,
-		// which remove its temp log.
-		utils.ErrCode = utils.ExitKeployError
-		return
-	}
 
 	svcProvider := provider.NewServiceProvider(logger, conf)
 	cmdConfigurator := provider.NewCmdConfigurator(logger, conf)
@@ -298,6 +306,14 @@ func start(ctx context.Context) {
 	if cmd, err := rootCmd.ExecuteC(); err != nil {
 		err = cli.HintUnknownCommand(rootCmd, err)
 		utils.ErrCode = finalExitCode(err, utils.ErrCode, cmd.CommandPath(), os.Stderr)
+	}
+
+	// Disarm targeting maps and detach BPF tracing links FIRST and fast upon
+	// command completion (before chown/profile/temp-file teardown) so shutdown
+	// deadlines or SIGKILL never catch a tracing link mid-close. The safety
+	// defer registered above remains as a backstop for panic/early-return paths.
+	if bpfsafety.HasActiveWork() {
+		bpfsafety.GracefulShutdown(context.Background(), logger)
 	}
 
 	// Restore keploy folder ownership if running under sudo (for Docker mode)
@@ -366,9 +382,11 @@ func writesKeployFolder(root *cobra.Command, args []string) bool {
 // asked for it on its own command line (args): --debug (the CLI forwards its
 // own --debug to the agent), or --debug-file. Nothing left in the folder
 // asks for it: a run after a --debug run writes no debug file unless it asks
-// too. Before opening the file, it adds the file's basename (unanchored, so
-// per-test-set copies at every depth are ignored too) to the folder's
-// .gitignore: a folder whose .gitignore cannot be written gets no debug file.
+// too. Before opening the file, it adds escaped, anchored entries for the
+// file's basename (/<base> and /*/<base>, covering the origin file and
+// single-segment per-test-set rotated copies without over-matching deeper
+// subtrees) to the folder's .gitignore: a folder whose .gitignore cannot be
+// written gets no debug file.
 //
 // All errors are non-fatal — if the file can't be opened (read-only mount,
 // permission, etc.), the process continues with the original logger.
@@ -381,8 +399,8 @@ func maybeAttachDebugFileSink(logger *zap.Logger, args []string) (*os.File, *log
 		return nil, nil
 	}
 	dir, name := filepath.Dir(path), filepath.Base(path)
-	// Ignored at every depth (no leading slash): the per-test-set copies too.
-	if err := utils.AddToGitIgnore(logger, dir, name); err != nil {
+	// Anchored to <dir>/<base> and <dir>/<scope>/<base>, with metacharacters escaped.
+	if err := utils.AddDebugFileToGitIgnore(logger, dir, name); err != nil {
 		logger.Warn("KEPLOY_DEBUG_FILE set, but its folder's .gitignore could not be made to ignore it; continuing without the debug file, which would land in a folder users commit",
 			zap.Error(err))
 		return nil, nil

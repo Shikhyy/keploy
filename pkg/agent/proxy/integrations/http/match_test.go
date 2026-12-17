@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,6 +33,8 @@ type mockMemDb struct {
 	deletedFiltered         *models.Mock
 	deleteFilteredReturn    bool
 	cursors                 map[string]int // backs MockCursorIndex/AdvanceMockCursor for cursor tests
+	mu                      sync.Mutex
+	claimed                 map[string]struct{}
 }
 
 // AnsweredRedacting makes the double a store that tells the set's answered
@@ -74,13 +77,19 @@ func (m *mockMemDb) AdvanceMockCursor(key string, servedIdx, n int) {
 func (m *mockMemDb) GetUnFilteredMocks() ([]*models.Mock, error) { return m.mocks, m.err }
 func (m *mockMemDb) GetFilteredMocks() ([]*models.Mock, error)   { return nil, nil }
 func (m *mockMemDb) UpdateUnFilteredMock(oldMock *models.Mock, newMock *models.Mock) bool {
+	m.mu.Lock()
 	m.updateUnFilteredMockOld = oldMock
 	m.updateUnFilteredMockNew = newMock
-	return m.updateUnFilteredReturn
+	ret := m.updateUnFilteredReturn
+	m.mu.Unlock()
+	return ret
 }
 func (m *mockMemDb) DeleteFilteredMock(mock models.Mock) bool {
+	m.mu.Lock()
 	m.deletedFiltered = &mock
-	return m.deleteFilteredReturn
+	ret := m.deleteFilteredReturn
+	m.mu.Unlock()
+	return ret
 }
 func (m *mockMemDb) DeleteUnFilteredMock(_ models.Mock) bool           { return false }
 func (m *mockMemDb) DeleteStartupMock(_ models.Mock) bool              { return false }
@@ -102,7 +111,24 @@ func (m *mockMemDb) WindowSnapshot() models.WindowSnapshot               { retur
 func (m *mockMemDb) CurrentTestWindow() (time.Time, time.Time)           { return time.Time{}, time.Time{} }
 func (m *mockMemDb) GetConnectionMocks(_ string) ([]*models.Mock, error) { return nil, nil }
 func (m *mockMemDb) SessionMockHitCounts() map[string]uint64             { return nil }
-func (m *mockMemDb) ClaimOnce(_ string) bool                             { return true }
+func (m *mockMemDb) ClaimOnce(key string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.claimed == nil {
+		m.claimed = make(map[string]struct{})
+	}
+	if _, ok := m.claimed[key]; ok {
+		return false
+	}
+	m.claimed[key] = struct{}{}
+	return true
+}
+
+func (m *mockMemDb) resetClaims() {
+	m.mu.Lock()
+	clear(m.claimed)
+	m.mu.Unlock()
+}
 
 func newHTTP() *HTTP {
 	return &HTTP{Logger: zap.NewNop()}
@@ -282,7 +308,7 @@ func TestHeadersContainKeys_FlakyHeaderSkippedByNoise(t *testing.T) {
 		noise[hdr] = []string{}
 	}
 
-	if !h.HeadersContainKeys(mockHeaders, actualHeaders, noise) {
+	if !h.HeadersContainKeys(mockHeaders, actualHeaders, noise, nil) {
 		t.Error("expected match to succeed when flaky headers are in noise, but it failed")
 	}
 }
@@ -301,7 +327,7 @@ func TestHeadersContainKeys_StrictMode_FlakyHeaderCausesMismatch(t *testing.T) {
 	}
 
 	// No noise — strict matching
-	if h.HeadersContainKeys(mockHeaders, actualHeaders, nil) {
+	if h.HeadersContainKeys(mockHeaders, actualHeaders, nil, nil) {
 		t.Error("expected match to fail in strict mode when X-Amz-Security-Token is missing, but it succeeded")
 	}
 }
@@ -325,7 +351,7 @@ func TestHeadersContainKeys_NonFlakyHeaderStillRequired(t *testing.T) {
 		noise[hdr] = []string{}
 	}
 
-	if h.HeadersContainKeys(mockHeaders, actualHeaders, noise) {
+	if h.HeadersContainKeys(mockHeaders, actualHeaders, noise, nil) {
 		t.Error("expected match to fail when non-flaky header X-Custom-App is missing, but it succeeded")
 	}
 }
@@ -352,7 +378,7 @@ func TestHeadersContainKeys_UserNoisePreserved(t *testing.T) {
 		}
 	}
 
-	if !h.HeadersContainKeys(mockHeaders, actualHeaders, noise) {
+	if !h.HeadersContainKeys(mockHeaders, actualHeaders, noise, nil) {
 		t.Error("expected match to succeed when X-Custom-Nonce is in user noise, but it failed")
 	}
 }

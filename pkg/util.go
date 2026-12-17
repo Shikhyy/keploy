@@ -34,6 +34,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 	"go.keploy.io/server/v3/pkg/agent/token"
 	"go.keploy.io/server/v3/pkg/models"
 
@@ -42,6 +43,7 @@ import (
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
+	"golang.org/x/net/http2"
 )
 
 var Emoji = "\U0001F430" + " Keploy:"
@@ -386,12 +388,41 @@ type SimulationConfig struct {
 	// URL it is sent to, the Host it asks for, and the Host header its test
 	// was recorded with ("" when it has none).
 	SentTo func(target *url.URL, host, recordedHost string)
+	// OnGotConn, when non-nil, is called immediately before the request bytes
+	// are written to the connection: from httptrace.ClientTrace.GotConn for
+	// HTTP and HTTP streaming (in client.Do's goroutine, after dial and TLS
+	// handshake, for a new or reused connection alike), and immediately before
+	// opening the stream on the dialed connection for gRPC. Returning a non-nil
+	// error aborts the request before any request bytes reach the app.
+	OnGotConn func(ctx context.Context) error
 	// TLSConfig, when non-nil, is applied to the http.Transport used by
 	// the replay client. Lets callers pin a specific cert (e.g. for
 	// short-lived replay pods serving a self-signed cert) without
 	// relaxing TLS verification globally. Default nil preserves the
 	// stdlib system-pool behaviour.
 	TLSConfig *tls.Config
+	// PeerOwnerChecker, when non-nil and TLSConfig is nil, verifies whether the
+	// live connected TCP peer (local -> remote) belongs to the application
+	// process scope Keploy launched so self-signed/dev certificates of the
+	// launched app can be trusted automatically while all other peers fail
+	// closed to SystemCertPool verification. Ignored when TLSConfig is non-nil.
+	PeerOwnerChecker ReplayPeerOwnerChecker
+	// CleartextGRPCFallbackHost, when non-empty, names the single non-loopback
+	// host (hostname or IP literal, without port) for which SimulateGRPC may
+	// fall back to cleartext HTTP/2 when a call recorded with :scheme https
+	// receives a non-TLS answer (tls.RecordHeaderError). Loopback peers remain
+	// eligible without this opt-in; any other non-loopback peer fails closed.
+	CleartextGRPCFallbackHost string
+	// CleartextGRPCFallbackTarget, when non-empty, names a single exact
+	// non-loopback host:port (for example from --base-path http://host:port)
+	// for which SimulateGRPC may fall back to cleartext HTTP/2 on a non-TLS
+	// answer. Both host and port must match the dialed authority.
+	CleartextGRPCFallbackTarget string
+	// TLSVerifiedAddrs, when non-nil, tracks dialed peer addresses
+	// (conn.RemoteAddr().String()) whose TLS handshake already succeeded in
+	// this run. SimulateGRPC never falls back to cleartext for an address in
+	// this set.
+	TLSVerifiedAddrs *TLSVerifiedAddrSet
 	// AppPortReachability, when non-nil, is asked about a test request that
 	// was refused, reset or dropped before an answer: an address the app can
 	// never be reached at fails the test at once, saying why, instead of
@@ -633,7 +664,7 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 	// placeholders (pkg/templates) on a copy before handing it here, and
 	// nothing here reads or writes template values.
 
-	reqBody := []byte(tc.HTTPReq.Body)
+	reqBody := tc.HTTPReq.EffectiveBodyBytes()
 	var err error
 
 	// A body kept beside the test case (over 1 MB) is read back from its
@@ -778,7 +809,7 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 		delete(tc.HTTPReq.Header, "Content-Length")
 	}
 
-	if tc.HTTPReq.Header["Content-Encoding"] != "" {
+	if !tc.HTTPReq.BodyUndecoded && tc.HTTPReq.Header["Content-Encoding"] != "" {
 		reqBody, err = Compress(logger, tc.HTTPReq.Header["Content-Encoding"], reqBody)
 		if err != nil {
 			utils.LogError(logger, err, "failed to compress the request body")
@@ -800,7 +831,7 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 	}
 	testURL = PublishedTarget(ctx, cfg, tc.HTTPReq.URL, testURL, appPort, true)
 
-	req, err := http.NewRequestWithContext(ctx, string(tc.HTTPReq.Method), testURL, bytes.NewBuffer(reqBody))
+	req, err := http.NewRequestWithContext(ctx, string(tc.HTTPReq.Method), testURL, bytes.NewReader(reqBody))
 	if err != nil {
 		// Its error quotes the test's URL: withheld in the line, kept for
 		// the test's report.
@@ -858,47 +889,92 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 	_, hasAcceptEncoding := req.Header["Accept-Encoding"]
 	disableCompression := !hasAcceptEncoding
 
-	var client *http.Client
+	var tlsClientConfig *tls.Config
+	if cfg.TLSConfig != nil {
+		tlsClientConfig = cfg.TLSConfig.Clone()
+		if len(tlsClientConfig.NextProtos) > 0 {
+			tlsClientConfig.NextProtos = append([]string(nil), tlsClientConfig.NextProtos...)
+		}
+	}
+
+	var transport *http.Transport
 	keepAlive, ok := req.Header["Connection"]
 	if ok && strings.EqualFold(keepAlive[0], "keep-alive") {
 		logger.Debug("simulating request with conn:keep-alive")
-		client = &http.Client{
-			Timeout: cfg.RequestTimeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-			Transport: &http.Transport{
-				DisableCompression: disableCompression,
-				TLSClientConfig:    cfg.TLSConfig,
-			},
+		transport = &http.Transport{
+			DisableCompression: disableCompression,
+			TLSClientConfig:    tlsClientConfig,
 		}
 	} else if ok && strings.EqualFold(keepAlive[0], "close") {
 		logger.Debug("simulating request with conn:close")
-		client = &http.Client{
-			Timeout: cfg.RequestTimeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-			Transport: &http.Transport{
-				DisableKeepAlives:  true,
-				DisableCompression: disableCompression,
-				TLSClientConfig:    cfg.TLSConfig,
-			},
+		transport = &http.Transport{
+			DisableKeepAlives:  true,
+			DisableCompression: disableCompression,
+			TLSClientConfig:    tlsClientConfig,
 		}
 	} else {
 		logger.Debug("simulating request with conn:keep-alive (maxIdleConn=1)")
-		client = &http.Client{
-			Timeout: cfg.RequestTimeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-			Transport: &http.Transport{
-				DisableKeepAlives:  false,
-				MaxIdleConns:       1,
-				DisableCompression: disableCompression,
-				TLSClientConfig:    cfg.TLSConfig,
-			},
+		transport = &http.Transport{
+			DisableKeepAlives:  false,
+			MaxIdleConns:       1,
+			DisableCompression: disableCompression,
+			TLSClientConfig:    tlsClientConfig,
 		}
+	}
+
+	if cfg.TLSConfig == nil && cfg.PeerOwnerChecker != nil {
+		var nextProtos []string
+		if tc.HTTPReq.ProtoMajor == 2 {
+			nextProtos = []string{"h2", "http/1.1"}
+		}
+		peerChecker := cfg.PeerOwnerChecker
+		transport.DialTLSContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			var dialer net.Dialer
+			rawConn, dialErr := dialer.DialContext(dialCtx, network, addr)
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			// Handshake directly on dialCtx so test.apiTimeout and the proven
+			// switch's no-clock rule govern the handshake identically to the
+			// default and --app-ca transports.
+			tlsConn, hsErr := handshakeReplayTLS(dialCtx, rawConn, replayTLSServerName(addr), nextProtos, nil, peerChecker)
+			if hsErr != nil {
+				_ = rawConn.Close()
+				return nil, hsErr
+			}
+			return tlsConn, nil
+		}
+	}
+
+	client := &http.Client{
+		Timeout: cfg.RequestTimeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Transport: transport,
+	}
+
+	// A request recorded over HTTP/2 is sent over HTTP/2: a cleartext one
+	// with prior knowledge (h2c), as a mesh sidecar on an "http2" port or an
+	// h2c client sends it, since an app that serves only HTTP/2 refuses
+	// HTTP/1.1; a TLS one negotiating it.
+	if tc.HTTPReq.ProtoMajor == 2 {
+		useHTTP2(client, req.URL.Scheme, disableCompression)
+	}
+
+	if req.URL.Scheme == "https" && cfg.TLSVerifiedAddrs != nil {
+		// net/http hands a request its connection only once the TLS handshake
+		// on it has succeeded: a gRPC test of the run at the same address is
+		// never replayed in cleartext after that (SimulateGRPC).
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			GotConn: func(got httptrace.GotConnInfo) {
+				if got.Conn != nil {
+					if addr := got.Conn.RemoteAddr(); addr != nil {
+						cfg.TLSVerifiedAddrs.Mark(addr.String())
+					}
+				}
+			},
+		}))
 	}
 
 	return &preparedHTTPRequest{
@@ -906,6 +982,24 @@ func prepareHTTPRequest(ctx context.Context, tc *models.TestCase, testSet string
 		Client:  client,
 		AppPort: appPort,
 	}, nil
+}
+
+// useHTTP2 makes client send over HTTP/2: over cleartext with prior
+// knowledge (h2c) for an http URL, negotiating it over TLS for an https one.
+func useHTTP2(client *http.Client, scheme string, disableCompression bool) {
+	if scheme == "http" {
+		client.Transport = &http2.Transport{
+			AllowHTTP:          true,
+			DisableCompression: disableCompression,
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, addr)
+			},
+		}
+		return
+	}
+	if t, ok := client.Transport.(*http.Transport); ok {
+		t.ForceAttemptHTTP2 = true
+	}
 }
 
 // endAtHeaders gives an answer that switches its connection to another
@@ -1224,6 +1318,112 @@ func heldOnConnection(req *http.Request, w *reSendWait) *http.Request {
 	}))
 }
 
+// SendAbortedError reports that a test request was aborted before any request
+// bytes were sent to the application because a pre-send hook failed (for
+// example, OnGotConn or BeforeSimulateReal returning an agent error).
+//
+// App-side error classifiers (isPreResponseConnRefused, IsAppConnectionError,
+// IsTransportConnReset, IsAppTimeout) do not read through SendAbortedError so
+// an agent error wrapping ECONNREFUSED, ECONNRESET, EOF, or a timeout is never
+// retried as an app refusal/reset or misattributed as APP_CONNECTION_ERROR /
+// APP_TIMEOUT. IsAppNoAnswer returns true for SendAbortedError because no
+// request reached the app and no answer came back, keeping replay's prune and
+// mappings.yaml holds active regardless of the underlying agent error shape.
+// Callers inspecting the underlying cause still match it via errors.Is /
+// errors.As through Unwrap.
+type SendAbortedError struct {
+	Err error
+}
+
+func (e *SendAbortedError) Error() string {
+	if e == nil || e.Err == nil {
+		return "request aborted before send"
+	}
+	return e.Err.Error()
+}
+
+func (e *SendAbortedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// IsSendAborted reports whether err is or wraps a *SendAbortedError.
+func IsSendAborted(err error) bool {
+	var sae *SendAbortedError
+	return errors.As(err, &sae)
+}
+
+// WrapSendAborted wraps err in *SendAbortedError unless err is nil or already
+// wraps one.
+func WrapSendAborted(err error) error {
+	if err == nil {
+		return nil
+	}
+	var sae *SendAbortedError
+	if errors.As(err, &sae) {
+		return err
+	}
+	return &SendAbortedError{Err: err}
+}
+
+// withOnGotConn returns req with a trace that invokes onGotConn in client.Do's
+// goroutine right before the request is written to the connection, plus a
+// cancel func and a getter for any abort error returned by onGotConn. Any time
+// spent inside onGotConn is held out of the app's answer-stall watchdog. When
+// onGotConn returns a non-nil error, withOnGotConn wraps it in
+// *SendAbortedError, closes info.Conn, and cancels the request context before
+// returning so net/http and x/net/http2 cannot write request bytes to the app
+// or retry on another connection, and doRequestWithConnRefusedRetry stops
+// immediately without probing or re-sending.
+func withOnGotConn(req *http.Request, onGotConn func(context.Context) error) (*http.Request, context.CancelFunc, func() error) {
+	if onGotConn == nil {
+		return req, func() {}, func() error { return nil }
+	}
+	simCtx, simCancel := context.WithCancelCause(req.Context())
+	var (
+		mu       sync.Mutex
+		abortErr error
+	)
+	traced := req.WithContext(httptrace.WithClientTrace(simCtx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			defer holdAnswerStall(simCtx)()
+			if err := onGotConn(simCtx); err != nil {
+				sae := WrapSendAborted(err)
+				mu.Lock()
+				if abortErr == nil {
+					abortErr = sae
+				}
+				mu.Unlock()
+				if info.Conn != nil {
+					_ = info.Conn.Close()
+				}
+				simCancel(sae)
+			}
+		},
+	}))
+	getAbortErr := func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		return abortErr
+	}
+	return traced, func() { simCancel(nil) }, getAbortErr
+}
+
+type cancelOnCloseReadCloser struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnCloseReadCloser) Close() error {
+	err := c.ReadCloser.Close()
+	if c.cancel != nil {
+		c.cancel()
+	}
+	return err
+}
+
 // waitToReSend is the wait of a test request refused at addr on a context
 // EndsWithApp marked, until it may be sent again: until addr accepts a
 // connection, or, where the address may not be probed (AddressProbeAllowed),
@@ -1281,6 +1481,9 @@ func waitToReSend(ctx context.Context, logger *zap.Logger, what, addr string, re
 // errors.Is unwraps the *url.Error -> *net.OpError -> *os.SyscallError ->
 // syscall.Errno chain, so no manual unwrapping is needed.
 func isPreResponseConnRefused(err error) bool {
+	if IsSendAborted(err) {
+		return false
+	}
 	return neterr.IsConnRefused(err)
 }
 
@@ -1400,7 +1603,7 @@ func (e *AppTimeoutError) Timeout() bool { return true }
 // app's answer, excluding ErrAnswerStalled, DNS timeouts, TCP dial timeouts,
 // unbounded mode, and gRPC's fallback default timeout when apiTimeout == 0.
 func IsAppTimeout(err error) bool {
-	if err == nil || errors.Is(err, ErrAnswerStalled) {
+	if err == nil || IsSendAborted(err) || errors.Is(err, ErrAnswerStalled) {
 		return false
 	}
 	var te *AppTimeoutError
@@ -1451,7 +1654,7 @@ func isClientAPITimeout(parentCtx context.Context, err error, timeout time.Durat
 // re-send its caller gates on the mocks the request consumed, and so does
 // IsAppNoAnswer.
 func IsAppConnectionError(err error) bool {
-	if err == nil {
+	if err == nil || IsSendAborted(err) {
 		return false
 	}
 	var dnsErr *net.DNSError
@@ -1464,13 +1667,16 @@ func IsAppConnectionError(err error) bool {
 // IsAppNoAnswer reports whether err says a test request got no complete
 // answer: none came in time (isTimedOut), the request was cancelled (a stop:
 // context.Canceled), or the connection closed part-way through the answer
-// (isAnswerCutShort). grpc-go turns the end of a call's
+// (isAnswerCutShort), or a pre-send hook aborted the request before bytes
+// reached the app (IsSendAborted). grpc-go turns the end of a call's
 // context into a status and keeps no cause, so a gRPC call's is its code
 // (isGRPCNoAnswer). This is replay's no-answer mark, and replay asks only this
-// to set it. It holds off a new mappings.yaml. The mocks prune runs past it,
-// keeping each marked test's own mocks, unless a cancel ended the request
-// (IsNoAnswerCanceled) or those mocks could not be read: then it holds the
-// whole set.
+// to set it. It holds off a new mappings.yaml. For ordinary app timeouts and
+// cut-short answers, the mocks prune runs past it, keeping each marked test's
+// own mocks, unless a cancel ended the request (IsNoAnswerCanceled) or those
+// mocks could not be read: then it holds the whole set. A pre-send abort
+// (IsSendAborted) holds the whole set via its own prune refusal reason
+// (send_aborted).
 //
 // It is not APP_CONNECTION_ERROR: a stop's cancel is not the app being down.
 // An answer that came back whole but does not decode (answerDoesNotDecode) is
@@ -1478,6 +1684,9 @@ func IsAppConnectionError(err error) bool {
 func IsAppNoAnswer(err error) bool {
 	if err == nil {
 		return false
+	}
+	if IsSendAborted(err) {
+		return true
 	}
 	return isTimedOut(err) ||
 		errors.Is(err, context.Canceled) ||
@@ -1521,7 +1730,7 @@ func IsNoAnswerCanceled(err error) bool {
 // nothing irreversible happened" invariant that makes the ECONNREFUSED re-send
 // safe. Without that gate this must NEVER drive a retry.
 func IsTransportConnReset(err error) bool {
-	if err == nil {
+	if err == nil || IsSendAborted(err) {
 		return false
 	}
 	// net/http surfaces a peer-side drop during the response read as a bare
@@ -1551,6 +1760,13 @@ func doRequestWithConnRefusedRetry(ctx context.Context, logger *zap.Logger, clie
 		resp, err := client.Do(req)
 		if err == nil {
 			return resp, nil
+		}
+		// Never probe or re-send a request whose own context has ended (for
+		// example, a pre-send OnGotConn abort or caller cancellation): net/http
+		// returns context.Cause(req.Context()), which may wrap an agent-side
+		// connection refusal or reset that did not come from the application.
+		if req.Context().Err() != nil {
+			return nil, err
 		}
 		refused := isPreResponseConnRefused(err)
 		// A reset or drop is asked about too: at a published port where the
@@ -1617,7 +1833,7 @@ func answerDoesNotDecode(status int, encoding string, err error) error {
 }
 
 // decodedPart is what of a body cut part-way decodes as its Content-Encoding
-// says: the bytes gzip or br gave before the cut, which may be none. A body
+// says: the bytes gzip, br or zstd gave before the cut, which may be none. A body
 // in no encoding, or in one keploy does not decode (Decompress keeps such a
 // body as it came), is kept as it came.
 func decodedPart(encoding string, data []byte) string {
@@ -1628,9 +1844,17 @@ func decodedPart(encoding string, data []byte) string {
 		if err != nil {
 			return ""
 		}
+		defer func() { _ = zr.Close() }()
 		r = zr
 	case "br":
 		r = brotli.NewReader(bytes.NewReader(data))
+	case "zstd":
+		zr, err := NewZstdHTTPReader(bytes.NewReader(data))
+		if err != nil {
+			return ""
+		}
+		defer zr.Close()
+		r = zr
 	default:
 		return string(data)
 	}
@@ -1669,7 +1893,18 @@ func SimulateHTTP(ctx context.Context, tc *models.TestCase, testSet string, logg
 	logger.Debug("Sending request to user app", zap.String("testcase", tc.Name), zap.Any("metadata", utils.GetReqShape(prepared.Request)), zap.Int64("content_length", prepared.Request.ContentLength))
 
 	// Execute the request (re-sending only on a pre-response connection-refused)
+	var cancelGotConn context.CancelFunc
+	var gotConnErr func() error
+	prepared.Request, cancelGotConn, gotConnErr = withOnGotConn(prepared.Request, cfg.OnGotConn)
+	defer cancelGotConn()
 	httpResp, errHTTPReq := doRequestWithConnRefusedRetry(ctx, logger, prepared.Client, prepared.Request, cfg.AppPortReachability, prepared.AppPort)
+	if abortErr := gotConnErr(); abortErr != nil {
+		if httpResp != nil && httpResp.Body != nil {
+			_ = httpResp.Body.Close()
+		}
+		prepared.Client.CloseIdleConnections()
+		return nil, abortErr
+	}
 	if errHTTPReq != nil {
 		prepared.Client.CloseIdleConnections()
 		if cfg.answer.didStall() {
@@ -1725,17 +1960,45 @@ func SimulateHTTP(ctx context.Context, tc *models.TestCase, testSet string, logg
 	}
 
 	// Decompress if needed
+	var respBodyUndecoded bool
 	if enc := httpResp.Header.Get("Content-Encoding"); enc != "" {
-		respBody, err = Decompress(logger, enc, respBody, MaxDecompressedSize)
-		if err != nil {
-			utils.LogError(logger, err, "failed to decode response body")
-			// A body that inflates past the cap decodes; it is only too large.
-			// It keeps Decompress's error, by which a caller tells it from a
-			// body that does not decode (ErrDecompressedTooLarge).
-			if errors.Is(err, ErrDecompressedTooLarge) {
-				return nil, err
+		switch strings.ToLower(strings.TrimSpace(enc)) {
+		case "", "identity":
+		case "gzip", "br", "zstd":
+			decoded, decErr := decompressReserving(logger, enc, respBody, MaxDecompressedSize, nil, false)
+			if decErr != nil {
+				// A body that inflates past the cap decodes; it is only too large.
+				// It keeps Decompress's error, by which a caller tells it from a
+				// body that does not decode (ErrDecompressedTooLarge).
+				if errors.Is(decErr, ErrDecompressedTooLarge) {
+					utils.LogError(logger, decErr, "failed to decode response body")
+					return nil, decErr
+				}
+				if tc.HTTPResp.BodyUndecoded || IsZstdWindowExceeded(decErr) {
+					logger.Warn("failed to decode HTTP response body; preserving raw bytes as binary",
+						zap.String("encoding", enc),
+						zap.String("reason", BodyDecodeErrorReason(decErr)),
+						zap.Int("raw_bytes", len(respBody)),
+						zap.Error(decErr))
+					respBodyUndecoded = true
+				} else {
+					utils.LogError(logger, decErr, "failed to decode response body")
+					return nil, answerDoesNotDecode(httpResp.StatusCode, enc, decErr)
+				}
+			} else {
+				respBody = decoded
 			}
-			return nil, answerDoesNotDecode(httpResp.StatusCode, enc, err)
+		default:
+			if tc.HTTPResp.BodyUndecoded {
+				logger.Warn("unsupported HTTP Content-Encoding; preserving raw response bytes as binary",
+					zap.String("encoding", enc),
+					zap.Int("raw_bytes", len(respBody)))
+				respBodyUndecoded = true
+			} else {
+				logger.Debug("unsupported HTTP Content-Encoding on legacy text recording; keeping raw response bytes in Body",
+					zap.String("encoding", enc),
+					zap.Int("raw_bytes", len(respBody)))
+			}
 		}
 	}
 
@@ -1744,8 +2007,13 @@ func SimulateHTTP(ctx context.Context, tc *models.TestCase, testSet string, logg
 	resp := &models.HTTPResp{
 		StatusCode:    httpResp.StatusCode,
 		StatusMessage: statusMessage,
-		Body:          string(respBody),
 		Header:        ToYamlHTTPHeader(httpResp.Header),
+	}
+	if respBodyUndecoded {
+		resp.BodyRaw = models.BinaryBytes(respBody)
+		resp.BodyUndecoded = true
+	} else {
+		resp.Body = string(respBody)
 	}
 
 	return resp, errHTTPReq
@@ -1792,7 +2060,23 @@ func SimulateHTTPStreaming(ctx context.Context, tc *models.TestCase, testSet str
 	logger.Debug("Sending streaming request to user app", zap.String("testcase", tc.Name), zap.Any("metadata", utils.GetReqShape(prepared.Request)), zap.Int64("content_length", prepared.Request.ContentLength))
 
 	// Execute the request (re-sending only on a pre-response connection-refused)
+	var cancelGotConn context.CancelFunc
+	var gotConnErr func() error
+	prepared.Request, cancelGotConn, gotConnErr = withOnGotConn(prepared.Request, cfg.OnGotConn)
+	cancelHandedOff := false
+	defer func() {
+		if !cancelHandedOff {
+			cancelGotConn()
+		}
+	}()
 	httpResp, errHTTPReq := doRequestWithConnRefusedRetry(ctx, logger, prepared.Client, prepared.Request, cfg.AppPortReachability, prepared.AppPort)
+	if abortErr := gotConnErr(); abortErr != nil {
+		if httpResp != nil && httpResp.Body != nil {
+			_ = httpResp.Body.Close()
+		}
+		prepared.Client.CloseIdleConnections()
+		return nil, abortErr
+	}
 	if errHTTPReq != nil {
 		prepared.Client.CloseIdleConnections()
 		if cfg.answer.didStall() {
@@ -1836,7 +2120,7 @@ func SimulateHTTPStreaming(ctx context.Context, tc *models.TestCase, testSet str
 	case "gzip":
 		gzipReader, gzErr := gzip.NewReader(httpResp.Body)
 		if gzErr != nil {
-			httpResp.Body.Close()
+			_ = httpResp.Body.Close()
 			if cfg.answer.didStall() {
 				// Not one byte of the stream came: nothing to compare.
 				return nil, cfg.answer.err()
@@ -1856,7 +2140,18 @@ func SimulateHTTPStreaming(ctx context.Context, tc *models.TestCase, testSet str
 		streamReader = NewCappedReadCloser(&gzipReadCloser{gzipReader: gzipReader, underlying: httpResp.Body}, MaxDecompressedSize)
 	case "br":
 		streamReader = NewCappedReadCloser(&brotliReadCloser{reader: brotli.NewReader(httpResp.Body), underlying: httpResp.Body}, MaxDecompressedSize)
-	case "":
+	case "zstd":
+		zstdReader, zErr := NewZstdHTTPReader(httpResp.Body)
+		if zErr != nil {
+			_ = httpResp.Body.Close()
+			if cfg.answer.didStall() {
+				return nil, cfg.answer.err()
+			}
+			utils.LogError(logger, zErr, "failed to create zstd reader for streaming response")
+			return nil, zErr
+		}
+		streamReader = NewCappedReadCloser(&zstdReadCloser{zstdReader: zstdReader, underlying: httpResp.Body}, MaxDecompressedSize)
+	case "", "identity":
 		// no-op, use httpResp.Body directly
 	default:
 		logger.Debug("unsupported content-encoding for stream; returning raw response body",
@@ -1866,6 +2161,10 @@ func SimulateHTTPStreaming(ctx context.Context, tc *models.TestCase, testSet str
 	if cfg.answer != nil {
 		streamReader = &answerReader{ReadCloser: streamReader, w: cfg.answer}
 		handedOff = true
+	}
+	if cfg.OnGotConn != nil {
+		streamReader = &cancelOnCloseReadCloser{ReadCloser: streamReader, cancel: cancelGotConn}
+		cancelHandedOff = true
 	}
 	return &StreamingHTTPResponse{
 		StatusCode:    httpResp.StatusCode,
@@ -1907,6 +2206,22 @@ func (b *brotliReadCloser) Read(p []byte) (int, error) {
 
 func (b *brotliReadCloser) Close() error {
 	return b.underlying.Close()
+}
+
+// zstdReadCloser wraps a zstd decoder and its underlying body so Close releases
+// both the decoder state and the HTTP response body.
+type zstdReadCloser struct {
+	zstdReader *zstd.Decoder
+	underlying io.ReadCloser
+}
+
+func (z *zstdReadCloser) Read(p []byte) (int, error) {
+	return z.zstdReader.Read(p)
+}
+
+func (z *zstdReadCloser) Close() error {
+	z.zstdReader.Close()
+	return z.underlying.Close()
 }
 
 // DetectHTTPStreamConfig is how a test case's response is read: as a stream
@@ -3643,6 +3958,48 @@ func WaitForPort(ctx context.Context, host string, port string, timeout time.Dur
 // privileges or a bad config.
 var ErrAgentNotReady = errors.New("keploy-agent did not become ready in time")
 
+type agentPortHeldSentinel struct{}
+
+func (*agentPortHeldSentinel) Error() string {
+	return ErrAgentNotReady.Error() + ": agent port holds or closes connections without answering healthy"
+}
+
+func (*agentPortHeldSentinel) Unwrap() error { return ErrAgentNotReady }
+
+// AgentPortHeld identifies this sentinel by behavior for callers matching
+// via errors.As without requiring a direct symbol pin.
+func (*agentPortHeldSentinel) AgentPortHeld() bool { return true }
+
+// ErrAgentPortHeld is the error of an agent watched at its URI whose port
+// accepts connections and holds or closes them without ever answering its
+// health check healthy (pkg/platform/http, agent_boot_watch.go). It wraps
+// ErrAgentNotReady so existing callers checking errors.Is(err,
+// ErrAgentNotReady) continue to match, while callers whose agent starts
+// asynchronously (such as a sidecar behind init containers) can distinguish a
+// bound but unresponsive port from one where nothing takes a connection yet.
+var ErrAgentPortHeld error = &agentPortHeldSentinel{}
+
+type agentPortUnopenedSentinel struct{}
+
+func (*agentPortUnopenedSentinel) Error() string {
+	return ErrAgentNotReady.Error() + ": nothing takes a connection on the agent port yet"
+}
+
+func (*agentPortUnopenedSentinel) Unwrap() error { return ErrAgentNotReady }
+
+// AgentPortUnopened identifies this sentinel by behavior for callers matching
+// via errors.As without requiring a direct symbol pin.
+func (*agentPortUnopenedSentinel) AgentPortUnopened() bool { return true }
+
+// ErrAgentPortUnopened is the error of an agent watched at its URI where
+// nothing ever took a connection during the watch window (pkg/platform/http,
+// agent_boot_watch.go). It wraps ErrAgentNotReady so existing callers checking
+// errors.Is(err, ErrAgentNotReady) continue to match, while callers waiting on
+// an asynchronously started agent (such as a sidecar behind init containers or
+// an image pull) can recognize the never-connected verdict by type rather than
+// matching error text.
+var ErrAgentPortUnopened error = &agentPortUnopenedSentinel{}
+
 // AgentStartWatcher is implemented by an instrumentation that can watch the
 // start of the agent it set up (pkg/platform/http's AgentClient): a wait for an
 // agent it did not start itself (docker compose starts it as a service of the
@@ -4108,6 +4465,33 @@ type TestCaseFilterSender interface {
 	SendTestCaseFilter(ctx context.Context, params models.MockFilterParams) (requestRead bool, err error)
 }
 
+// FilterAck reports per-call response acknowledgements from an agent's
+// /updatemockparams response headers. TolerateAbsentHeaderKeys is a capability
+// flag meaning the agent understands MockFilterParams.TolerateAbsentHeaderKeys
+// (not that tolerance was applied for that call — e.g. KEPLOY_PROVEN=1 forces
+// tolerance off).
+type FilterAck struct {
+	TestRequestRead          bool
+	AbsentPropagatedApplied  bool
+	AbsentHeaderNames        bool
+	TolerateAbsentHeaderKeys bool
+}
+
+// FilterAckSender is an optional extension of the instrumentation a replay
+// talks to the agent through: SendFilterWithAck sends params as
+// UpdateMockParams does and returns the per-call response acknowledgements.
+type FilterAckSender interface {
+	SendFilterWithAck(ctx context.Context, params models.MockFilterParams) (FilterAck, error)
+}
+
+// ExcusedAbsentHeaderNamesReader is an optional extension of the
+// instrumentation a replay talks to the agent through: it drains the
+// absent-header-name excusals (from the per-test list or the requestheader
+// bucket) attributed to testID at excusal time.
+type ExcusedAbsentHeaderNamesReader interface {
+	DrainExcusedAbsentHeaderNames(ctx context.Context, testID string) ([]models.ExcusedAbsentHeader, error)
+}
+
 // BackgroundRulesReader is an optional extension of the instrumentation a
 // replay talks to the agent through: the background rules the agent said, in
 // its answer to the last staging call, it serves the staged set by
@@ -4258,8 +4642,44 @@ func FilterPerTestAndLaxPromotedInFlightAware(ctx context.Context, logger *zap.L
 // the window (ServeWindow.Windows, models.WindowSchedule.EdgeOwner), as the
 // mock manager's staging then stages it: the set's recorded windows. Nil
 // windows keep none, as FilterPerTestAndLaxPromotedInFlightAware.
+type mockCopyMode uint8
+
+const (
+	mockCopyDeep mockCopyMode = iota
+	mockCopyShallow
+	mockCopyInPlace
+)
+
+func copyMockForFilter(m *models.Mock, mode mockCopyMode) *models.Mock {
+	switch mode {
+	case mockCopyInPlace:
+		return m
+	case mockCopyShallow:
+		return m.ShallowCopy()
+	default:
+		return m.DeepCopy()
+	}
+}
+
 func FilterPerTestAndLaxPromotedWithWindows(ctx context.Context, logger *zap.Logger, m []*models.Mock, afterTime time.Time, beforeTime time.Time, strict bool, firstWindowStart, inFlightFrom time.Time, strictWindow bool, windows *models.WindowSchedule) ([]*models.Mock, []*models.Mock) {
-	perTestInWindow, promotedToSession := filterByTimeStampInFlightAware(ctx, logger, m, afterTime, beforeTime, strict, firstWindowStart, inFlightFrom, strictWindow, windows)
+	return filterPerTestAndLaxPromotedWithWindowsMode(ctx, logger, m, afterTime, beforeTime, strict, firstWindowStart, inFlightFrom, strictWindow, windows, mockCopyDeep)
+}
+
+// FilterPerTestAndLaxPromotedWithWindowsNoDeepCopy is
+// FilterPerTestAndLaxPromotedWithWindows without whole-mock DeepCopy: when
+// owned is true (mocks freshly decoded from DiskMocks), TestModeInfo fields
+// are updated in place; otherwise ShallowCopy isolates TestModeInfo while
+// sharing immutable Spec payloads.
+func FilterPerTestAndLaxPromotedWithWindowsNoDeepCopy(ctx context.Context, logger *zap.Logger, m []*models.Mock, afterTime time.Time, beforeTime time.Time, strict bool, firstWindowStart, inFlightFrom time.Time, strictWindow bool, windows *models.WindowSchedule, owned bool) ([]*models.Mock, []*models.Mock) {
+	mode := mockCopyShallow
+	if owned {
+		mode = mockCopyInPlace
+	}
+	return filterPerTestAndLaxPromotedWithWindowsMode(ctx, logger, m, afterTime, beforeTime, strict, firstWindowStart, inFlightFrom, strictWindow, windows, mode)
+}
+
+func filterPerTestAndLaxPromotedWithWindowsMode(ctx context.Context, logger *zap.Logger, m []*models.Mock, afterTime time.Time, beforeTime time.Time, strict bool, firstWindowStart, inFlightFrom time.Time, strictWindow bool, windows *models.WindowSchedule, mode mockCopyMode) ([]*models.Mock, []*models.Mock) {
+	perTestInWindow, promotedToSession := filterByTimeStampInFlightAwareMode(ctx, logger, m, afterTime, beforeTime, strict, firstWindowStart, inFlightFrom, strictWindow, windows, mode)
 
 	sort.SliceStable(perTestInWindow, func(i, j int) bool {
 		return perTestInWindow[i].Spec.ReqTimestampMock.Before(perTestInWindow[j].Spec.ReqTimestampMock)
@@ -4288,7 +4708,21 @@ func FilterConfigMocks(ctx context.Context, logger *zap.Logger, m []*models.Mock
 // tier-aware strict branch) and reach MockManager.SetMocksWithWindow
 // where the startup-tier partition sorts them correctly.
 func FilterConfigMocksTierAware(ctx context.Context, logger *zap.Logger, m []*models.Mock, afterTime time.Time, beforeTime time.Time, strict bool, firstWindowStart time.Time) []*models.Mock {
-	filteredMocks, unfilteredMocks := filterByTimeStampTierAware(ctx, logger, m, afterTime, beforeTime, strict, firstWindowStart)
+	return filterConfigMocksTierAwareMode(ctx, logger, m, afterTime, beforeTime, strict, firstWindowStart, mockCopyDeep)
+}
+
+// FilterConfigMocksTierAwareNoDeepCopy is FilterConfigMocksTierAware without
+// whole-pool DeepCopy (in-place when owned, ShallowCopy otherwise).
+func FilterConfigMocksTierAwareNoDeepCopy(ctx context.Context, logger *zap.Logger, m []*models.Mock, afterTime time.Time, beforeTime time.Time, strict bool, firstWindowStart time.Time, owned bool) []*models.Mock {
+	mode := mockCopyShallow
+	if owned {
+		mode = mockCopyInPlace
+	}
+	return filterConfigMocksTierAwareMode(ctx, logger, m, afterTime, beforeTime, strict, firstWindowStart, mode)
+}
+
+func filterConfigMocksTierAwareMode(ctx context.Context, logger *zap.Logger, m []*models.Mock, afterTime time.Time, beforeTime time.Time, strict bool, firstWindowStart time.Time, mode mockCopyMode) []*models.Mock {
+	filteredMocks, unfilteredMocks := filterByTimeStampInFlightAwareMode(ctx, logger, m, afterTime, beforeTime, strict, firstWindowStart, time.Time{}, false, nil, mode)
 
 	sort.SliceStable(filteredMocks, func(i, j int) bool {
 		return filteredMocks[i].Spec.ReqTimestampMock.Before(filteredMocks[j].Spec.ReqTimestampMock)
@@ -4331,19 +4765,37 @@ func IsTestWindow(afterTime, beforeTime time.Time) bool {
 // names the test's whole recording, ExactMapping), or no kind placed at its
 // answer, it is FilterTcsMocksMapping.
 func FilterTcsMocksMappingInWindow(ctx context.Context, logger *zap.Logger, m []*models.Mock, mocksPresentInMapping []string, afterTime, beforeTime time.Time) []*models.Mock {
-	if !models.AnswerPlacedRegistered() || !IsTestWindow(afterTime, beforeTime) {
-		return FilterTcsMocksMapping(ctx, logger, m, mocksPresentInMapping)
+	return filterTcsMocksMappingInWindowMode(ctx, logger, m, mocksPresentInMapping, afterTime, beforeTime, mockCopyDeep)
+}
+
+// FilterTcsMocksMappingInWindowNoDeepCopy is FilterTcsMocksMappingInWindow
+// without whole-mock DeepCopy (in-place when owned, ShallowCopy otherwise).
+func FilterTcsMocksMappingInWindowNoDeepCopy(ctx context.Context, logger *zap.Logger, m []*models.Mock, mocksPresentInMapping []string, afterTime, beforeTime time.Time, owned bool) []*models.Mock {
+	mode := mockCopyShallow
+	if owned {
+		mode = mockCopyInPlace
 	}
-	names := append([]string(nil), mocksPresentInMapping...)
-	for _, mk := range m {
-		if mk == nil || !models.IsAnswerPlaced(mk) {
-			continue
-		}
-		if place := models.PlaceOf(mk); !place.Before(afterTime) && !place.After(beforeTime) {
-			names = append(names, mk.Name)
+	return filterTcsMocksMappingInWindowMode(ctx, logger, m, mocksPresentInMapping, afterTime, beforeTime, mode)
+}
+
+func filterTcsMocksMappingInWindowMode(ctx context.Context, logger *zap.Logger, m []*models.Mock, mocksPresentInMapping []string, afterTime, beforeTime time.Time, mode mockCopyMode) []*models.Mock {
+	names := mocksPresentInMapping
+	if models.AnswerPlacedRegistered() && IsTestWindow(afterTime, beforeTime) {
+		names = append([]string(nil), mocksPresentInMapping...)
+		for _, mk := range m {
+			if mk == nil || !models.IsAnswerPlaced(mk) {
+				continue
+			}
+			if place := models.PlaceOf(mk); !place.Before(afterTime) && !place.After(beforeTime) {
+				names = append(names, mk.Name)
+			}
 		}
 	}
-	return FilterTcsMocksMapping(ctx, logger, m, names)
+	filteredMocks, _ := filterByMappingMode(ctx, logger, m, names, mode)
+	sort.SliceStable(filteredMocks, func(i, j int) bool {
+		return filteredMocks[i].Spec.ReqTimestampMock.Before(filteredMocks[j].Spec.ReqTimestampMock)
+	})
+	return filteredMocks
 }
 
 // FilterConfigMocksMapping tags the reusable (config/session/connection) pool
@@ -4382,7 +4834,21 @@ func FilterTcsMocksMappingInWindow(ctx context.Context, logger *zap.Logger, m []
 // on a pool where neither rule fires. The property claimed here is narrower and
 // is the one that matters: mapping membership is not a chronological signal, so
 // it must not reorder this pool.
-func FilterConfigMocksMapping(_ context.Context, logger *zap.Logger, m []*models.Mock, mocksPresentInMapping []string) []*models.Mock {
+func FilterConfigMocksMapping(ctx context.Context, logger *zap.Logger, m []*models.Mock, mocksPresentInMapping []string) []*models.Mock {
+	return filterConfigMocksMappingMode(ctx, logger, m, mocksPresentInMapping, mockCopyDeep)
+}
+
+// FilterConfigMocksMappingNoDeepCopy is FilterConfigMocksMapping without
+// whole-pool DeepCopy (in-place when owned, ShallowCopy otherwise).
+func FilterConfigMocksMappingNoDeepCopy(ctx context.Context, logger *zap.Logger, m []*models.Mock, mocksPresentInMapping []string, owned bool) []*models.Mock {
+	mode := mockCopyShallow
+	if owned {
+		mode = mockCopyInPlace
+	}
+	return filterConfigMocksMappingMode(ctx, logger, m, mocksPresentInMapping, mode)
+}
+
+func filterConfigMocksMappingMode(_ context.Context, logger *zap.Logger, m []*models.Mock, mocksPresentInMapping []string, mode mockCopyMode) []*models.Mock {
 	mapping := make(map[string]bool, len(mocksPresentInMapping))
 	for _, name := range mocksPresentInMapping {
 		mapping[name] = true
@@ -4394,11 +4860,11 @@ func FilterConfigMocksMapping(_ context.Context, logger *zap.Logger, m []*models
 		if mock == nil {
 			continue
 		}
-		p := mock.DeepCopy()
+		p := copyMockForFilter(mock, mode)
 		if p.Version != "api.keploy.io/v1beta1" && p.Version != "api.keploy.io/v1beta2" {
 			isNonKeploy = true
 		}
-		p.TestModeInfo.IsFiltered = mapping[p.Name]
+		p.TestModeInfo.IsFiltered = mapping[p.Name] || p.TestModeInfo.IsSessionMapped
 		pool = append(pool, p)
 	}
 	if isNonKeploy {
@@ -4583,7 +5049,11 @@ func filterByTimeStampTierAware(ctx context.Context, logger *zap.Logger, m []*mo
 // slice too, under the strict window, a plain per-test mock the edge rule
 // gives the window (models.WindowSchedule.EdgeOwnedBy), stated lifetime or
 // not; nil: no edge rule.
-func filterByTimeStampInFlightAware(_ context.Context, logger *zap.Logger, m []*models.Mock, afterTime time.Time, beforeTime time.Time, strictPerCall bool, firstWindowStart, inFlightFrom time.Time, strictWindow bool, windows *models.WindowSchedule) ([]*models.Mock, []*models.Mock) {
+func filterByTimeStampInFlightAware(ctx context.Context, logger *zap.Logger, m []*models.Mock, afterTime time.Time, beforeTime time.Time, strictPerCall bool, firstWindowStart, inFlightFrom time.Time, strictWindow bool, windows *models.WindowSchedule) ([]*models.Mock, []*models.Mock) {
+	return filterByTimeStampInFlightAwareMode(ctx, logger, m, afterTime, beforeTime, strictPerCall, firstWindowStart, inFlightFrom, strictWindow, windows, mockCopyDeep)
+}
+
+func filterByTimeStampInFlightAwareMode(_ context.Context, logger *zap.Logger, m []*models.Mock, afterTime time.Time, beforeTime time.Time, strictPerCall bool, firstWindowStart, inFlightFrom time.Time, strictWindow bool, windows *models.WindowSchedule, mode mockCopyMode) ([]*models.Mock, []*models.Mock) {
 
 	filteredMocks := make([]*models.Mock, 0)
 	unfilteredMocks := make([]*models.Mock, 0)
@@ -4605,9 +5075,11 @@ func filterByTimeStampInFlightAware(_ context.Context, logger *zap.Logger, m []*
 		if mock == nil {
 			continue
 		}
-		// doing deep copy to prevent data race, which was happening due to the write to isFiltered
-		// field in this for loop, and write in mockmanager functions.
-		p := mock.DeepCopy()
+		// Copy according to mode: external Filter* callers deep-copy to keep
+		// caller slices isolated; agent staging uses in-place (freshly decoded
+		// from DiskMocks) or ShallowCopy (isolating TestModeInfo while sharing
+		// immutable Spec payloads).
+		p := copyMockForFilter(mock, mode)
 		if p.Version != "api.keploy.io/v1beta1" && p.Version != "api.keploy.io/v1beta2" {
 			isNonKeploy = true
 		}
@@ -5036,7 +5508,11 @@ func effectiveLifetimeForRouting(m *models.Mock) models.Lifetime {
 	return models.LifetimePerTest
 }
 
-func filterByMapping(_ context.Context, logger *zap.Logger, m []*models.Mock, mocksPresentInMapping []string) ([]*models.Mock, []*models.Mock) {
+func filterByMapping(ctx context.Context, logger *zap.Logger, m []*models.Mock, mocksPresentInMapping []string) ([]*models.Mock, []*models.Mock) {
+	return filterByMappingMode(ctx, logger, m, mocksPresentInMapping, mockCopyDeep)
+}
+
+func filterByMappingMode(_ context.Context, logger *zap.Logger, m []*models.Mock, mocksPresentInMapping []string, mode mockCopyMode) ([]*models.Mock, []*models.Mock) {
 	mapping := make(map[string]bool, len(mocksPresentInMapping))
 	for _, name := range mocksPresentInMapping {
 		mapping[name] = true
@@ -5047,12 +5523,18 @@ func filterByMapping(_ context.Context, logger *zap.Logger, m []*models.Mock, mo
 		if mock == nil {
 			continue
 		}
-		p := mock.DeepCopy()
+		p := copyMockForFilter(mock, mode)
 		if p.Version != "api.keploy.io/v1beta1" && p.Version != "api.keploy.io/v1beta2" {
 			isNonKeploy = true
 		}
 		if mapping[p.Name] {
 			p.TestModeInfo.IsFiltered = true
+			filtered = append(filtered, p)
+		} else if p.IsReadThrough() {
+			// Session read-through mocks are unmapped by construction; keep
+			// them in the filtered slice passed to MockManager so
+			// SetMocksWithWindow routes them into the read-through tier.
+			p.TestModeInfo.IsFiltered = false
 			filtered = append(filtered, p)
 		} else {
 			p.TestModeInfo.IsFiltered = false
@@ -5403,12 +5885,143 @@ func readAllReserved(r io.Reader, limit int64, reserve func(int64) bool) ([]byte
 	}
 }
 
+// ZstdHTTPMaxWindow caps the zstd decoder (and re-encoder) window for HTTP
+// Content-Encoding: zstd per RFC 8878 §3.1.1.1.2 / RFC 9659 (8 MiB). Frames
+// declaring a larger window are rejected with zstd.ErrWindowSizeExceeded so a
+// stream cannot make the agent or replayer allocate an unbounded window.
+const ZstdHTTPMaxWindow = 8 << 20
+
+// zstdDecoderBaseBytes accounts for the fixed non-window memory a synchronous
+// klauspost/compress/zstd decoder holds (frame/block structs, FSE/Huffman
+// decode tables, and a 128 KiB max block buffer).
+const zstdDecoderBaseBytes = 512 << 10
+
+// NewZstdHTTPReader returns a synchronous, low-memory zstd decoder bounded to
+// ZstdHTTPMaxWindow (8 MiB). Callers must Close the returned decoder.
+func NewZstdHTTPReader(r io.Reader) (*zstd.Decoder, error) {
+	return zstd.NewReader(r,
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderLowmem(true),
+		zstd.WithDecoderMaxWindow(ZstdHTTPMaxWindow),
+	)
+}
+
+// zstdWindowForReserve returns the window bytes (clamped to ZstdHTTPMaxWindow)
+// that a zstd stream declares in its first frame header, for DecompressReserving.
+func zstdWindowForReserve(data []byte) int64 {
+	var hdr zstd.Header
+	if err := hdr.Decode(data); err != nil {
+		return ZstdHTTPMaxWindow
+	}
+	var w uint64
+	if hdr.SingleSegment {
+		w = hdr.FrameContentSize
+	} else {
+		w = hdr.WindowSize
+	}
+	if w == 0 || w > ZstdHTTPMaxWindow {
+		return ZstdHTTPMaxWindow
+	}
+	return int64(w)
+}
+
+// IsZstdWindowExceeded reports whether err came from a zstd frame exceeding
+// ZstdHTTPMaxWindow (8 MiB): streaming frames return zstd.ErrWindowSizeExceeded
+// while single-segment frames return zstd.ErrDecoderSizeExceeded when
+// FrameContentSize > maxWindowSize.
+func IsZstdWindowExceeded(err error) bool {
+	return errors.Is(err, zstd.ErrWindowSizeExceeded) || errors.Is(err, zstd.ErrDecoderSizeExceeded)
+}
+
+// BodyDecodeErrorReason maps a Content-Encoding decode error to a concise,
+// stable metadata/log reason.
+func BodyDecodeErrorReason(err error) string {
+	if IsZstdWindowExceeded(err) {
+		return "window_exceeded"
+	}
+	return "decode_failed"
+}
+
+// DecompressQuiet is Decompress without internal ERROR logging on decode
+// failures, for callers that classify and log errors themselves.
+func DecompressQuiet(logger *zap.Logger, encoding string, data []byte, limit int64) ([]byte, error) {
+	return decompressReserving(logger, encoding, data, limit, nil, false)
+}
+
+// IsSupportedContentEncoding reports whether keploy decodes (or passes through
+// uncompressed as empty/identity) the given Content-Encoding value.
+func IsSupportedContentEncoding(encoding string) bool {
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "", "identity", "gzip", "br", "zstd":
+		return true
+	default:
+		return false
+	}
+}
+
+// DecodeHTTPBody decodes an HTTP body for storage (recording). Unlike
+// Decompress, when decoding fails (corrupt stream, zstd window > 8 MiB) or the
+// Content-Encoding is unsupported and the raw bytes are not valid UTF-8, it
+// logs a WARN and returns (raw, true, reason, nil) so callers store the exact
+// wire bytes as binary (BodyRaw + BodyUndecoded) instead of corrupting them
+// into UTF-8 text (U+FFFD). Valid UTF-8 bodies sent under an unsupported
+// encoding (e.g. misused Content-Encoding: UTF-8 or none on JSON) are kept as
+// text losslessly so structured matching and body noise continue to apply.
+// Over-limit payloads (ErrDecompressedTooLarge) still return an error.
+func DecodeHTTPBody(logger *zap.Logger, encoding string, raw []byte, limit int64) (body []byte, undecoded bool, reason string, err error) {
+	return DecodeHTTPBodyReserving(logger, encoding, raw, limit, nil)
+}
+
+// DecodeHTTPBodyReserving is DecodeHTTPBody with DecompressReserving's memory
+// reservation hook. Both ErrDecompressedTooLarge and ErrDecodeRefused are
+// returned as errors; all other decode failures and non-UTF-8 unsupported
+// encodings log a WARN and return (raw, true, reason, nil).
+func DecodeHTTPBodyReserving(logger *zap.Logger, encoding string, raw []byte, limit int64, reserve func(int64) bool) (body []byte, undecoded bool, reason string, err error) {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	if len(raw) == 0 {
+		return raw, false, "", nil
+	}
+	enc := strings.ToLower(strings.TrimSpace(encoding))
+	switch enc {
+	case "", "identity":
+		return raw, false, "", nil
+	case "gzip", "br", "zstd":
+		decoded, decErr := decompressReserving(logger, encoding, raw, limit, reserve, false)
+		if decErr == nil {
+			return decoded, false, "", nil
+		}
+		if errors.Is(decErr, ErrDecompressedTooLarge) || errors.Is(decErr, ErrDecodeRefused) {
+			return nil, false, "", decErr
+		}
+		reason = BodyDecodeErrorReason(decErr)
+		logger.Warn("failed to decode HTTP body; storing raw bytes as binary",
+			zap.String("encoding", encoding),
+			zap.String("reason", reason),
+			zap.Int("raw_bytes", len(raw)),
+			zap.Error(decErr))
+		return raw, true, reason, nil
+	default:
+		if utf8.Valid(raw) {
+			logger.Debug("unsupported HTTP Content-Encoding with valid UTF-8 body; storing as text",
+				zap.String("encoding", encoding),
+				zap.Int("raw_bytes", len(raw)))
+			return raw, false, "", nil
+		}
+		logger.Warn("unsupported HTTP Content-Encoding; storing raw bytes as binary",
+			zap.String("encoding", encoding),
+			zap.Int("raw_bytes", len(raw)))
+		return raw, true, "unsupported_encoding", nil
+	}
+}
+
 // Decompress inflates data per the given Content-Encoding, reading at most
 // limit bytes (see MaxDecompressedSize) so a bomb errors instead of OOMing;
 // errors.Is(err, ErrDecompressedTooLarge) distinguishes that from a corrupt
 // stream. The encoding is matched case-insensitively after trimming —
 // Compress uses the same matching, so a recorded body round-trips at replay.
-// An unsupported encoding (e.g. zstd, deflate) is returned undecompressed.
+// An unsupported encoding (e.g. deflate) is returned undecompressed.
 func Decompress(logger *zap.Logger, encoding string, data []byte, limit int64) ([]byte, error) {
 	return DecompressReserving(logger, encoding, data, limit, nil)
 }
@@ -5419,7 +6032,8 @@ func Decompress(logger *zap.Logger, encoding string, data []byte, limit int64) (
 // grows it, in whole heap pages, and the decoder's own state: gzip's window,
 // tables and headers as large as the format allows, brotli's ring buffer as
 // large as the stream's window allows and its prefix-code tables as large
-// as the format allows, with one group's again while it regrows them), and
+// as the format allows, with one group's again while it regrows them, or
+// zstd's frame window up to ZstdHTTPMaxWindow plus decoder state), and
 // tells it reserve(-n) once it holds n bytes less (the buffer it outgrew, the decoder
 // it closed). A refusal stops the decode at once: it returns
 // ErrDecodeRefused, holding nothing. On success what stays reserved is the
@@ -5427,6 +6041,10 @@ func Decompress(logger *zap.Logger, encoding string, data []byte, limit int64) (
 // decode reserves nothing: data is returned as it is. A nil reserve is
 // Decompress.
 func DecompressReserving(logger *zap.Logger, encoding string, data []byte, limit int64, reserve func(n int64) bool) ([]byte, error) {
+	return decompressReserving(logger, encoding, data, limit, reserve, true)
+}
+
+func decompressReserving(logger *zap.Logger, encoding string, data []byte, limit int64, reserve func(n int64) bool, logDecodeErr bool) ([]byte, error) {
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "br":
 		logger.Debug("decompressing brotli compressed data")
@@ -5449,7 +6067,7 @@ func DecompressReserving(logger *zap.Logger, encoding string, data []byte, limit
 			// the regular size-limit drop) — logging it here too would
 			// double-report every oversized body as a decode failure. So is
 			// a refusal: the caller that refused counts it.
-			if !errors.Is(err, ErrDecompressedTooLarge) && !errors.Is(err, ErrDecodeRefused) {
+			if logDecodeErr && !errors.Is(err, ErrDecompressedTooLarge) && !errors.Is(err, ErrDecodeRefused) {
 				utils.LogError(logger, err, "failed to read the brotli compressed data")
 			}
 			return nil, err
@@ -5467,7 +6085,9 @@ func DecompressReserving(logger *zap.Logger, encoding string, data []byte, limit
 		defer giveBack(reserve, state)
 		reader, err := gzip.NewReader(bytes.NewReader(data))
 		if err != nil {
-			utils.LogError(logger, err, "failed to create gzip reader")
+			if logDecodeErr {
+				utils.LogError(logger, err, "failed to create gzip reader")
+			}
 			return nil, err
 		}
 		defer reader.Close()
@@ -5475,8 +6095,34 @@ func DecompressReserving(logger *zap.Logger, encoding string, data []byte, limit
 		if err != nil {
 			// See the brotli branch: over-limit and a refusal are the
 			// caller's to report.
-			if !errors.Is(err, ErrDecompressedTooLarge) && !errors.Is(err, ErrDecodeRefused) {
+			if logDecodeErr && !errors.Is(err, ErrDecompressedTooLarge) && !errors.Is(err, ErrDecodeRefused) {
 				utils.LogError(logger, err, "failed to read the gzip compressed data")
+			}
+			return nil, err
+		}
+		return decodedData, nil
+	case "zstd":
+		logger.Debug("decompressing zstd compressed data")
+		var state int64
+		if reserve != nil {
+			state = zstdDecoderBaseBytes + zstdWindowForReserve(data)
+			if !reserveFor(reserve, state) {
+				return nil, ErrDecodeRefused
+			}
+		}
+		defer giveBack(reserve, state)
+		reader, err := NewZstdHTTPReader(bytes.NewReader(data))
+		if err != nil {
+			if logDecodeErr {
+				utils.LogError(logger, err, "failed to create zstd reader")
+			}
+			return nil, err
+		}
+		defer reader.Close()
+		decodedData, err := readAllReserved(reader, limit, reserve)
+		if err != nil {
+			if logDecodeErr && !errors.Is(err, ErrDecompressedTooLarge) && !errors.Is(err, ErrDecodeRefused) {
+				utils.LogError(logger, err, "failed to read the zstd compressed data")
 			}
 			return nil, err
 		}
@@ -5486,7 +6132,7 @@ func DecompressReserving(logger *zap.Logger, encoding string, data []byte, limit
 		// is already uncompressed.
 		return data, nil
 	default:
-		// Common on proxied traffic (zstd, deflate, ...) — debug, not warn,
+		// Common on proxied traffic (deflate, ...) — debug, not warn,
 		// matching the streaming path in SimulateHTTPStreaming.
 		logger.Debug("unsupported Content-Encoding; storing body without decompression",
 			zap.String("encoding", encoding))
@@ -5512,6 +6158,10 @@ var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(nil) }}
 // compresses them as a new writer would.
 var brotliWriters [2]sync.Pool
 
+// zstdWriters keeps synchronous zstd encoders bounded to ZstdHTTPMaxWindow
+// between calls, mirroring gzipWriters and brotliWriters.
+var zstdWriters sync.Pool
+
 // brotliLargeBody is the body size from which a brotli writer at the
 // default quality and window hashes with its large table.
 const brotliLargeBody = 1 << 20
@@ -5531,6 +6181,165 @@ func brotliClass(n int) int {
 // An unsupported encoding is returned uncompressed, mirroring Decompress.
 func Compress(logger *zap.Logger, encoding string, data []byte) ([]byte, error) {
 	return compress(logger, encoding, data, true)
+}
+
+// CompressParts is body cut at each offset in offsets (ascending), compressed
+// per encoding as one stream flushed at each cut and closed at the last:
+// parts[i] is piece i's wire bytes, and wire all of them. An encoding keploy
+// does not compress is returned as it is. Encoders are pooled (gzipWriters,
+// brotliWriters, zstdWriters) so held/streamed zstd answers reuse the encoder
+// rather than allocating a fresh 8 MiB history per call.
+func CompressParts(encoding, body string, offsets []int) (parts [][]byte, wire []byte, err error) {
+	var buf bytes.Buffer
+	var w interface {
+		Write([]byte) (int, error)
+		Flush() error
+		Close() error
+	}
+	var release func()
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "gzip":
+		gw := gzipWriters.Get().(*gzip.Writer)
+		gw.Reset(&buf)
+		w = gw
+		release = func() {
+			gw.Reset(nil)
+			gzipWriters.Put(gw)
+		}
+	case "br":
+		pool := &brotliWriters[brotliClass(len(body))]
+		bw, _ := pool.Get().(*brotli.Writer)
+		if bw == nil {
+			bw = brotli.NewWriter(nil)
+		}
+		bw.Reset(&buf)
+		w = bw
+		release = func() {
+			bw.Reset(nil)
+			pool.Put(bw)
+		}
+	case "zstd":
+		zw, _ := zstdWriters.Get().(*zstd.Encoder)
+		if zw == nil {
+			var zerr error
+			zw, zerr = zstd.NewWriter(nil,
+				zstd.WithEncoderConcurrency(1),
+				zstd.WithWindowSize(ZstdHTTPMaxWindow))
+			if zerr != nil {
+				return nil, nil, zerr
+			}
+		}
+		zw.Reset(&buf)
+		w = zw
+		release = func() {
+			zw.Reset(nil)
+			zstdWriters.Put(zw)
+		}
+	}
+	prev, cut := 0, 0
+	for i, off := range offsets {
+		piece := body[prev:off]
+		prev = off
+		if w == nil {
+			buf.WriteString(piece)
+		} else {
+			// Error paths deliberately discard the encoder rather than returning
+			// an unknown-state encoder to the pool.
+			if _, werr := w.Write([]byte(piece)); werr != nil {
+				return nil, nil, werr
+			}
+			if i == len(offsets)-1 {
+				err = w.Close()
+			} else {
+				err = w.Flush()
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		parts = append(parts, buf.Bytes()[cut:buf.Len():buf.Len()])
+		cut = buf.Len()
+	}
+	if release != nil {
+		release()
+	}
+	return parts, buf.Bytes(), nil
+}
+
+// legacyZstdMagic is the 4-byte RFC 8878 zstd frame magic (28 b5 2f fd).
+// 0xb5 after ASCII '(' is never valid UTF-8, so a non-undecoded Body starting
+// with this prefix under Content-Encoding: zstd can only be a legacy raw-zstd
+// body recorded before Keploy decoded zstd.
+const (
+	legacyZstdMagic         = "\x28\xb5\x2f\xfd"
+	legacyZstdCorruptedText = "\x28\xef\xbf\xbd\x2f\xef\xbf\xbd"
+)
+
+func contentEncodingFromMap(headers map[string]string) string {
+	for k, v := range headers {
+		if strings.EqualFold(k, "Content-Encoding") {
+			return strings.ToLower(strings.TrimSpace(v))
+		}
+	}
+	return ""
+}
+
+// NormalizeLegacyZstdHTTPBody upgrades a legacy raw-zstd Body (recorded by an
+// older Keploy that stored wire bytes verbatim in Body via YAML !!binary) on
+// load so replay does not double-compress it or compare raw bytes against a
+// newly decoded response. When the raw frame decodes within ZstdHTTPMaxWindow
+// and MaxDecompressedSize, Body is replaced with the decoded text; otherwise
+// the exact raw bytes are moved into BodyRaw with BodyUndecoded=true. A body
+// that starts with the U+FFFD-corrupted signature from legacy JSON storage logs
+// a warning advising re-recording.
+func NormalizeLegacyZstdHTTPBody(logger *zap.Logger, headers map[string]string, body *string, bodyRaw *models.BinaryBytes, bodyUndecoded *bool) {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	if body == nil || bodyRaw == nil || bodyUndecoded == nil {
+		return
+	}
+	if *bodyUndecoded || len(*bodyRaw) > 0 || len(*body) < 4 {
+		return
+	}
+	if contentEncodingFromMap(headers) != "zstd" {
+		return
+	}
+	if strings.HasPrefix(*body, legacyZstdMagic) {
+		raw := []byte(*body)
+		decoded, err := DecompressQuiet(logger, "zstd", raw, MaxDecompressedSize)
+		if err == nil {
+			*body = string(decoded)
+			return
+		}
+		logger.Warn("loaded legacy raw zstd body that could not be decoded; preserving raw bytes as binary",
+			zap.String("reason", BodyDecodeErrorReason(err)),
+			zap.Int("raw_bytes", len(raw)),
+			zap.Error(err))
+		*bodyRaw = models.BinaryBytes(raw)
+		*body = ""
+		*bodyUndecoded = true
+		return
+	}
+	if strings.HasPrefix(*body, legacyZstdCorruptedText) {
+		logger.Warn("recorded by an older keploy with a corrupted zstd body; re-record")
+	}
+}
+
+// NormalizeLegacyZstdReq normalizes a legacy raw-zstd HTTPReq body on load.
+func NormalizeLegacyZstdReq(logger *zap.Logger, req *models.HTTPReq) {
+	if req == nil {
+		return
+	}
+	NormalizeLegacyZstdHTTPBody(logger, req.Header, &req.Body, &req.BodyRaw, &req.BodyUndecoded)
+}
+
+// NormalizeLegacyZstdResp normalizes a legacy raw-zstd HTTPResp body on load.
+func NormalizeLegacyZstdResp(logger *zap.Logger, resp *models.HTTPResp) {
+	if resp == nil {
+		return
+	}
+	NormalizeLegacyZstdHTTPBody(logger, resp.Header, &resp.Body, &resp.BodyRaw, &resp.BodyUndecoded)
 }
 
 // CompressWithoutEnd is Compress for a body served without its end (an
@@ -5575,6 +6384,27 @@ func compress(logger *zap.Logger, encoding string, data []byte, end bool) ([]byt
 		}
 		bw.Reset(nil)
 		pool.Put(bw)
+		return compressedBuffer.Bytes(), nil
+	case "zstd":
+		logger.Debug("compressing data using zstd")
+		var compressedBuffer bytes.Buffer
+		zw, _ := zstdWriters.Get().(*zstd.Encoder)
+		if zw == nil {
+			var err error
+			zw, err = zstd.NewWriter(nil,
+				zstd.WithEncoderConcurrency(1),
+				zstd.WithWindowSize(ZstdHTTPMaxWindow))
+			if err != nil {
+				utils.LogError(logger, err, "failed to create zstd writer")
+				return nil, err
+			}
+		}
+		zw.Reset(&compressedBuffer)
+		if err := compressInto(logger, zw, "zstd", data, end); err != nil {
+			return nil, err
+		}
+		zw.Reset(nil)
+		zstdWriters.Put(zw)
 		return compressedBuffer.Bytes(), nil
 	}
 	return data, nil
@@ -5840,9 +6670,10 @@ var controlPlaneProbed sync.Map
 // verifyControlPlaneGuarded checks that an agent this process launched is
 // really enforcing the control-plane token it was handed.
 //
-// A token that never reaches the agent fails OPEN rather than closed: an agent
-// started with no --token-file natively, or whose docker or compose client did
-// not pass the variable through to the container, has no token, and serves its
+// An agent of this release that gets no token refuses to start. An older agent
+// image (a user can pin one) does not: one before v3.6.72 checks no token at
+// all, and one from v3.6.72 up to this release enforces a token it is handed
+// but serves open when the token did not reach it. Either way it serves its
 // whole control plane — live TLS session keys included — to anything that can
 // reach the port, while this process keeps sending a header nothing checks.
 // Every request still succeeds, so nothing downstream notices and no test of a
@@ -5858,15 +6689,28 @@ var controlPlaneProbed sync.Map
 // drives an agent something else started — a sidecar k8s-proxy injected, whose
 // token (if it has one) k8s-proxy put in its pod spec, or a pinned agent image
 // that predates the token — made no handoff of its own, and blaming one that
-// never happened is a false alarm at error level. A sidecar without a token
-// says for itself that it is running unauthenticated; an image that predates
-// the token says nothing, as it checks nothing.
+// never happened is a false alarm at error level. An agent of this release
+// with no token refuses to start, so one this process launched that does not
+// refuse the probe is an older agent image whose token did not reach it (or
+// that predates v3.6.72 and checks none), or a regression.
 //
-// Reported rather than fatal: an agent that could not be given a token still
-// records and replays, and refusing to run would be the worse outcome. It is
+// Reported rather than fatal: an older agent image still records and
+// replays, and refusing to run would break every user who pins one. It is
 // logged at error level so that it reaches the operator and fails keploy's own
 // CI, which treats any ERROR in a run as fatal.
+// optedOutOfAgentAuth is token.OptedOut: a variable for the probe's tests,
+// which cannot reset the process's session.
+var optedOutOfAgentAuth = token.OptedOut
+
 func verifyControlPlaneGuarded(ctx context.Context, logger *zap.Logger, agentURI string) {
+	if optedOutOfAgentAuth() {
+		// The operator opted out (an agent with no token serves its API
+		// open, on purpose): there is no token to have handed over, and an
+		// open agent is what was asked for, not a failed handoff.
+		logger.Debug("not checking the control-plane authentication of an agent started without a token under "+token.InsecureNoAuthEnv+"=true",
+			zap.String("agent", ShownAgentURI(agentURI)))
+		return
+	}
 	launch, launched := token.Launched(agentURI)
 	if !launched {
 		logger.Debug("not checking the control-plane authentication of an agent this process did not launch",
@@ -5910,7 +6754,7 @@ func verifyControlPlaneGuarded(ctx context.Context, logger *zap.Logger, agentURI
 	utils.LogError(logger, nil, "the agent is NOT enforcing control-plane authentication: it accepted a request carrying an invalid token",
 		zap.Int("probe_status", resp.StatusCode),
 		zap.String("impact", "/agent/pcap/keylog streams live TLS session keys and /agent/stop and /agent/storemocks alter this session; any local user or neighbouring container that can reach the agent port can use them"),
-		zap.String("next_step", "the token this keploy process handed to the agent did not reach it — check that the agent was started with --token-file (native), or that "+token.Env+" reached the docker or docker compose client's environment (docker; a doas in front of docker compose resets that environment unless its doas.conf rule has keepenv or setenv { "+token.Env+" }), and report this if you did not change how keploy starts its agent"))
+		zap.String("next_step", "the token this keploy process handed to the agent did not reach it, or the agent image predates v3.6.72 and checks none (this release's agent image refuses to start without its token and says why) — check that the agent was started with --token-file (native), or that "+token.Env+" reached the docker or docker compose client's environment (docker; a doas in front of docker compose resets that environment unless its doas.conf rule has keepenv or setenv { "+token.Env+" }), and report this if you did not change how keploy starts its agent"))
 }
 
 // controlPlaneProbeTimeout bounds the check above. Generous: the agent answered

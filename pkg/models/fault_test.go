@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"gopkg.in/yaml.v3"
 )
 
 // Each fault the format has, spelled the one way it has for it, validates;
@@ -35,6 +36,9 @@ func TestFaultValidate(t *testing.T) {
 		{"stopped reading of an app that ended its side first", Fault{Kind: FaultStoppedReading, AfterHead: true, BodyBytes: 5, AppEndedFirst: true}, ""},
 		{"timeout of an app that ended its side first", Fault{Kind: FaultTimeout, AppEndedFirst: true}, ""},
 		{"timeout after the head, of an app that ended its side first", Fault{Kind: FaultTimeout, AfterHead: true, BodyBytes: 3, AppEndedFirst: true}, ""},
+		{"timeout open at stop", Fault{Kind: FaultTimeout, OpenAtStop: true}, ""},
+		{"timeout open at stop after the head", Fault{Kind: FaultTimeout, AfterHead: true, OpenAtStop: true}, ""},
+		{"timeout open at stop after the head and part of the body", Fault{Kind: FaultTimeout, AfterHead: true, BodyBytes: 5, OpenAtStop: true}, ""},
 
 		{"no kind", Fault{}, "no kind"},
 		{"unknown kind", Fault{Kind: "tls_alert"}, "upgrade keploy"},
@@ -64,6 +68,12 @@ func TestFaultValidate(t *testing.T) {
 		{"eof of an app that ended its side first", Fault{Kind: FaultEOF, AppEndedFirst: true}, "only kinds stopped_reading and timeout"},
 		{"truncate of an app that ended its side first", Fault{Kind: FaultTruncate, BodyBytes: 5, AppEndedFirst: true}, "only kinds stopped_reading and timeout"},
 		{"delay of an app that ended its side first", Fault{Kind: FaultDelay, Delay: time.Second, AppEndedFirst: true}, "a delay sends the whole answer"},
+		{"reset open at stop", Fault{Kind: FaultReset, OpenAtStop: true}, "open_at_stop"},
+		{"eof open at stop", Fault{Kind: FaultEOF, OpenAtStop: true}, "open_at_stop"},
+		{"truncate open at stop", Fault{Kind: FaultTruncate, BodyBytes: 5, OpenAtStop: true}, "open_at_stop"},
+		{"stopped reading open at stop", Fault{Kind: FaultStoppedReading, AfterHead: true, BodyBytes: 5, OpenAtStop: true}, "open_at_stop"},
+		{"delay open at stop", Fault{Kind: FaultDelay, Delay: time.Second, OpenAtStop: true}, "open_at_stop"},
+		{"timeout open at stop and app ended first", Fault{Kind: FaultTimeout, AppEndedFirst: true, OpenAtStop: true}, "open_at_stop"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.f.Validate()
@@ -96,6 +106,7 @@ func TestFaultString(t *testing.T) {
 		{&Fault{Kind: FaultReset, AfterHead: true, BodyBytes: 12}, "upstream reset after the head and 12 body bytes"},
 		{&Fault{Kind: FaultEOF}, "upstream closed with no answer"},
 		{&Fault{Kind: FaultTimeout}, "no answer until the application closed"},
+		{&Fault{Kind: FaultTimeout, OpenAtStop: true}, "open when the recording stopped: no answer, held until the application closed"},
 		{&Fault{Kind: FaultTimeout, AfterHead: true, BodyBytes: 3}, "upstream sent the head and 3 body bytes, then nothing until the application closed"},
 		{&Fault{Kind: FaultTruncate, BodyBytes: 10}, "upstream sent the head and 10 body bytes, then closed"},
 		{&Fault{Kind: FaultStoppedReading, AfterHead: true, BodyBytes: 5}, "the application read the head and 5 body bytes, then stopped reading and closed"},
@@ -109,8 +120,9 @@ func TestFaultString(t *testing.T) {
 	}
 }
 
-// A fault is enacted on HTTP calls only: on any other call it is refused,
-// never served as the recorded answer; on an HTTP call it is validated.
+// A fault is enacted on HTTP, HTTP/2 and gRPC calls only: on any other call it
+// is refused, never served as the recorded answer; on an HTTP call it is
+// validated (a gRPC call's: TestAGRPCMocksFaultIsValidated).
 func TestMockValidateFault(t *testing.T) {
 	if err := (&Mock{Kind: Postgres}).ValidateFault(); err != nil {
 		t.Fatalf("a mock with no fault: %v", err)
@@ -120,7 +132,7 @@ func TestMockValidateFault(t *testing.T) {
 	}
 	pg := &Mock{Name: "mock-3", Kind: Postgres, Spec: MockSpec{Fault: &Fault{Kind: FaultReset}}}
 	err := pg.ValidateFault()
-	if !errors.Is(err, ErrFaultUnsupported) || !strings.Contains(err.Error(), "mock-3") || !strings.Contains(err.Error(), "HTTP calls only") {
+	if !errors.Is(err, ErrFaultUnsupported) || !strings.Contains(err.Error(), "mock-3") || !strings.Contains(err.Error(), "HTTP, HTTP/2 and gRPC calls only") {
 		t.Fatalf("a fault on a Postgres call: %v, want it refused, naming the mock and why", err)
 	}
 	h := &Mock{Name: "mock-4", Kind: HTTP, Spec: MockSpec{Fault: &Fault{Kind: FaultTruncate, BodyBytes: 2}}}
@@ -158,6 +170,7 @@ func TestFaultServedNamesTheMockAndItsFault(t *testing.T) {
 		{&Mock{Name: "mock-1", Kind: HTTP}, ""},
 		{&Mock{Name: "mock-12", Kind: HTTP, Spec: MockSpec{Fault: &Fault{Kind: FaultReset}}}, "mock-12: upstream reset after 0 bytes, as recorded"},
 		{&Mock{Name: "mock-7", Kind: HTTP, Spec: MockSpec{Fault: &Fault{Kind: FaultTimeout}}}, "mock-7: no answer until the application closed, as recorded"},
+		{&Mock{Name: "mock-3", Kind: HTTP, Spec: MockSpec{Fault: &Fault{Kind: FaultTimeout, OpenAtStop: true}}}, "mock-3: open when the recording stopped: no answer, held until the application closed, as recorded"},
 	} {
 		if got := c.mock.FaultServed(); got != c.want {
 			t.Errorf("FaultServed() = %q, want %q", got, c.want)
@@ -231,8 +244,8 @@ func TestFaultMockKindHasNoHyphen(t *testing.T) {
 	}
 }
 
-// An HTTP mock with a fault is written as HttpFault, and only it; a document's
-// kind and its fault must go together.
+// An HTTP mock with a fault is written as HttpFault, a gRPC one as
+// GrpcFault, and only they; a document's kind and its fault must go together.
 func TestDiskKindAndFaultKindMismatch(t *testing.T) {
 	f := &Fault{Kind: FaultEOF}
 	for _, tc := range []struct {
@@ -241,7 +254,11 @@ func TestDiskKindAndFaultKindMismatch(t *testing.T) {
 	}{
 		{Mock{Kind: HTTP, Spec: MockSpec{Fault: f}}, HTTPFault},
 		{Mock{Kind: HTTP}, HTTP},
+		{Mock{Kind: HTTP2, Spec: MockSpec{Fault: f}}, HTTP2Fault},
+		{Mock{Kind: HTTP2}, HTTP2},
 		{Mock{Kind: DNS, Spec: MockSpec{Fault: f}}, DNS},
+		{Mock{Kind: GRPC_EXPORT, Spec: MockSpec{Fault: f}}, GRPCFault},
+		{Mock{Kind: GRPC_EXPORT}, GRPC_EXPORT},
 	} {
 		if got := tc.m.DiskKind(); got != tc.want {
 			t.Errorf("DiskKind(%s, fault %v) = %s, want %s", tc.m.Kind, tc.m.Spec.Fault, got, tc.want)
@@ -253,6 +270,8 @@ func TestDiskKindAndFaultKindMismatch(t *testing.T) {
 		bad  bool
 	}{
 		{HTTP, f, true}, {HTTPFault, nil, true}, {HTTPFault, f, false}, {HTTP, nil, false}, {DNS, f, false},
+		{HTTP2, f, true}, {HTTP2Fault, nil, true}, {HTTP2Fault, f, false}, {HTTP2, nil, false},
+		{GRPC_EXPORT, f, true}, {GRPCFault, nil, true}, {GRPCFault, f, false}, {GRPC_EXPORT, nil, false},
 	} {
 		if got := FaultKindMismatch(tc.kind, tc.f) != ""; got != tc.bad {
 			t.Errorf("FaultKindMismatch(%s, %v) refuses: %v, want %v", tc.kind, tc.f, got, tc.bad)
@@ -281,5 +300,399 @@ func TestAFaultsAppEndedFirstMarkRoundTripsThroughBSON(t *testing.T) {
 		if _, err := bson.Raw(b).LookupErr("app_ended_first"); (err == nil) != want.AppEndedFirst {
 			t.Fatalf("bson of %+v: the app_ended_first key is there = %v, want %v", want, err == nil, want.AppEndedFirst)
 		}
+	}
+}
+
+// A gRPC mock's fault is accepted only by a build whose gRPC mock server
+// enacts it; elsewhere it is refused (skipped when read), never served whole.
+func TestAGRPCFaultNeedsAnEnactor(t *testing.T) {
+	m := &Mock{Name: "m", Kind: GRPC_EXPORT, Spec: MockSpec{Fault: &Fault{Kind: FaultReset}}}
+	faultEnactors.Delete(GRPC_EXPORT)
+	t.Cleanup(func() { faultEnactors.Delete(GRPC_EXPORT) })
+	if err := m.ValidateFault(); !errors.Is(err, ErrFaultUnsupported) {
+		t.Fatalf("no enactor: %v; want ErrFaultUnsupported", err)
+	}
+	RegisterFaultEnactor(GRPC_EXPORT)
+	if err := m.ValidateFault(); err != nil {
+		t.Fatalf("with an enactor: %v", err)
+	}
+	if !FaultEnacted(HTTP) {
+		t.Fatal("HTTP's faults are keploy's own to enact")
+	}
+}
+
+func TestAnHTTP2FaultNeedsAnEnactor(t *testing.T) {
+	m := &Mock{Name: "h2-watch", Kind: HTTP2, Spec: MockSpec{Fault: &Fault{Kind: FaultTimeout, OpenAtStop: true}}}
+	faultEnactors.Delete(HTTP2)
+	UnregisterHTTP2AfterHeadFaultEnactor()
+	t.Cleanup(func() {
+		faultEnactors.Delete(HTTP2)
+		UnregisterHTTP2AfterHeadFaultEnactor()
+	})
+	if err := m.ValidateFault(); !errors.Is(err, ErrFaultUnsupported) {
+		t.Fatalf("no enactor: %v; want ErrFaultUnsupported", err)
+	}
+	RegisterFaultEnactor(HTTP2)
+	if err := m.ValidateFault(); err != nil {
+		t.Fatalf("with an enactor: %v", err)
+	}
+	bad := &Mock{Name: "h2-bad", Kind: HTTP2, Spec: MockSpec{Fault: &Fault{Kind: FaultReset, AfterHead: true, Messages: 1}}}
+	if err := bad.ValidateFault(); err == nil {
+		t.Fatal("expected error for fault messages on HTTP2 mock")
+	}
+	for _, f := range []*Fault{
+		{Kind: FaultTimeout},
+		{Kind: FaultReset},
+		{Kind: FaultEOF},
+		{Kind: FaultDelay, Delay: time.Second},
+	} {
+		unsupported := &Mock{Name: "h2-other", Kind: HTTP2, Spec: MockSpec{Fault: f}}
+		if err := unsupported.ValidateFault(); !errors.Is(err, ErrFaultUnsupported) {
+			t.Fatalf("HTTP2 fault %+v: got %v, want ErrFaultUnsupported", f, err)
+		}
+	}
+
+	// Without RegisterHTTP2AfterHeadFaultEnactor, even well-formed HTTP/2
+	// open_at_stop after_head mocks (head-only and partial-body) must fail
+	// closed with ErrFaultUnsupported and clear upgrade guidance so an older
+	// integrations build skips only that mock instead of serving a no-head hold.
+	validHeadOnly := &Mock{
+		Name: "h2-watch-after-head",
+		Kind: HTTP2,
+		Spec: MockSpec{
+			HTTP2Req:  &HTTP2Req{Method: Method("GET")},
+			HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"content-type": "text/event-stream"}},
+			Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+		},
+	}
+	validPartialBody := &Mock{
+		Name: "h2-watch-partial-body",
+		Kind: HTTP2,
+		Spec: MockSpec{
+			HTTP2Req: &HTTP2Req{Method: Method("GET")},
+			HTTP2Resp: &HTTP2Resp{
+				StatusCode: 200,
+				Headers:    map[string]string{"content-type": "text/event-stream", "content-length": "100"},
+				Body:       "data: initial\n\n",
+			},
+			Fault: &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true, BodyBytes: 15},
+		},
+	}
+	for _, m := range []*Mock{validHeadOnly, validPartialBody} {
+		err := m.ValidateFault()
+		if !errors.Is(err, ErrFaultUnsupported) {
+			t.Fatalf("unregistered %s: got %v, want ErrFaultUnsupported", m.Name, err)
+		}
+		if !strings.Contains(err.Error(), "this keploy cannot enact") || !strings.Contains(err.Error(), "upgrade") {
+			t.Fatalf("unregistered %s error = %q, want 'this keploy cannot enact' and 'upgrade'", m.Name, err.Error())
+		}
+	}
+
+	RegisterHTTP2AfterHeadFaultEnactor()
+	t.Cleanup(UnregisterHTTP2AfterHeadFaultEnactor)
+	if !HTTP2AfterHeadFaultEnacted() {
+		t.Fatal("expected HTTP2AfterHeadFaultEnacted() to be true")
+	}
+	if err := validHeadOnly.ValidateFault(); err != nil {
+		t.Fatalf("valid HTTP2 head-only after_head mock rejected: %v", err)
+	}
+	if got, want := validHeadOnly.FaultServed(), "h2-watch-after-head: open when the recording stopped: upstream sent the head and 0 body bytes, held until the application closed, as recorded"; got != want {
+		t.Fatalf("head-only FaultServed() = %q, want %q", got, want)
+	}
+	if err := validPartialBody.ValidateFault(); err != nil {
+		t.Fatalf("valid HTTP2 partial-body after_head mock rejected: %v", err)
+	}
+	if got, want := validPartialBody.FaultServed(), "h2-watch-partial-body: open when the recording stopped: upstream sent the head and 15 body bytes, held until the application closed, as recorded"; got != want {
+		t.Fatalf("partial-body FaultServed() = %q, want %q", got, want)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		mock    *Mock
+		wantErr error
+	}{
+		{
+			name: "chunked unsupported on HTTP2",
+			mock: &Mock{Name: "m-chunked", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true, Chunked: true},
+			}},
+			wantErr: ErrFaultUnsupported,
+		},
+		{
+			name: "missing HTTP2Resp",
+			mock: &Mock{Name: "m-noresp", Kind: HTTP2, Spec: MockSpec{
+				Fault: &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "informational 100 status",
+			mock: &Mock{Name: "m-100", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 100},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "204 No Content bodyless status",
+			mock: &Mock{Name: "m-204", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 204},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "304 Not Modified bodyless status",
+			mock: &Mock{Name: "m-304", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 304},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "HEAD request method",
+			mock: &Mock{Name: "m-head", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Req:  &HTTP2Req{Method: Method("HEAD")},
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "CONNECT request method",
+			mock: &Mock{Name: "m-connect", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Req:  &HTTP2Req{Method: Method("CONNECT")},
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "zero body_bytes with non-empty recorded body",
+			mock: &Mock{Name: "m-uncounted-body", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Body: "data"},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true, BodyBytes: 0},
+			}},
+		},
+		{
+			name: "body_bytes exceeds recorded body length",
+			mock: &Mock{Name: "m-overflow-body", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Body: "abc"},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true, BodyBytes: 5},
+			}},
+		},
+		{
+			name: "negative body_bytes",
+			mock: &Mock{Name: "m-neg-body", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true, BodyBytes: -1},
+			}},
+		},
+		{
+			name: "Content-Length zero",
+			mock: &Mock{Name: "m-cl0", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"Content-Length": "0"}},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "invalid Content-Length",
+			mock: &Mock{Name: "m-cl-bad", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"content-length": "not-a-num"}},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "body_bytes meets Content-Length (already complete)",
+			mock: &Mock{Name: "m-cl-done", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"content-length": "5"}, Body: "hello"},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true, BodyBytes: 5},
+			}},
+		},
+		{
+			name: "gRPC request content-type",
+			mock: &Mock{Name: "m-grpc-req", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Req:  &HTTP2Req{Method: Method("POST"), Headers: map[string]string{"content-type": "application/grpc"}},
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"content-type": "text/event-stream"}},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "gRPC response content-type with subtype",
+			mock: &Mock{Name: "m-grpc-resp", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Req:  &HTTP2Req{Method: Method("POST")},
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"Content-Type": "application/grpc+proto; charset=utf-8"}},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "response trailers present",
+			mock: &Mock{Name: "m-trailers", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Req:  &HTTP2Req{Method: Method("GET")},
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Trailers: map[string]string{"x-checksum": "abc"}},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+		{
+			name: "conflicting Content-Length headers",
+			mock: &Mock{Name: "m-cl-conflict", Kind: HTTP2, Spec: MockSpec{
+				HTTP2Req:  &HTTP2Req{Method: Method("GET")},
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"content-length": "6", "Content-Length": "9"}},
+				Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+			}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.mock.ValidateFault()
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("%s: got %v, want %v", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+
+	// application/grpc-web is ordinary HTTP/2 framing, not gRPC, and remains allowed.
+	grpcWebMock := &Mock{Name: "m-grpc-web", Kind: HTTP2, Spec: MockSpec{
+		HTTP2Req:  &HTTP2Req{Method: Method("POST"), Headers: map[string]string{"content-type": "application/grpc-web+proto"}},
+		HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"content-type": "application/grpc-web+proto"}},
+		Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+	}}
+	if err := grpcWebMock.ValidateFault(); err != nil {
+		t.Fatalf("grpc-web HTTP/2 after_head mock unexpectedly rejected: %v", err)
+	}
+
+	// Agreeing duplicate-case Content-Length headers remain allowed.
+	agreeingCLMock := &Mock{Name: "m-cl-agree", Kind: HTTP2, Spec: MockSpec{
+		HTTP2Req:  &HTTP2Req{Method: Method("GET")},
+		HTTP2Resp: &HTTP2Resp{StatusCode: 200, Headers: map[string]string{"content-length": "10", "Content-Length": " 10 "}},
+		Fault:     &Fault{Kind: FaultTimeout, OpenAtStop: true, AfterHead: true},
+	}}
+	if err := agreeingCLMock.ValidateFault(); err != nil {
+		t.Fatalf("agreeing Content-Length HTTP/2 after_head mock unexpectedly rejected: %v", err)
+	}
+}
+
+func TestFaultGRPCString(t *testing.T) {
+	for _, tc := range []struct {
+		f    *Fault
+		want string
+	}{
+		{&Fault{Kind: FaultReset}, "upstream reset after 0 messages"},
+		{&Fault{Kind: FaultReset, AfterHead: true, Messages: 2}, "upstream reset after the headers and 2 messages"},
+		{&Fault{Kind: FaultTimeout, AfterHead: true, Messages: 1}, "upstream sent the headers and 1 message, then nothing until the application closed"},
+		{&Fault{Kind: FaultTimeout}, "no answer until the application closed"},
+		{&Fault{Kind: FaultDelay, Delay: 1500 * time.Millisecond}, "answer held 1.5s"},
+		{nil, ""},
+	} {
+		if got := tc.f.GRPCString(); got != tc.want {
+			t.Errorf("GRPCString(%+v) = %q, want %q", tc.f, got, tc.want)
+		}
+	}
+}
+
+// A replay summary says a gRPC mock's fault in messages, an HTTP one's in
+// bytes.
+func TestFaultServedSaysAGRPCFaultInMessages(t *testing.T) {
+	f := &Fault{Kind: FaultReset, AfterHead: true, Messages: 2}
+	for _, kind := range []Kind{GRPC_EXPORT, GRPCFault} {
+		m := &Mock{Name: "g1", Kind: kind, Spec: MockSpec{Fault: f}}
+		if got, want := m.FaultServed(), "g1: upstream reset after the headers and 2 messages, as recorded"; got != want {
+			t.Errorf("%s: FaultServed() = %q, want %q", kind, got, want)
+		}
+	}
+	h := &Mock{Name: "h1", Kind: HTTP, Spec: MockSpec{Fault: &Fault{Kind: FaultReset, AfterHead: true, BodyBytes: 4}}}
+	if got, want := h.FaultServed(), "h1: upstream reset after the head and 4 body bytes, as recorded"; got != want {
+		t.Errorf("HTTP: FaultServed() = %q, want %q", got, want)
+	}
+}
+
+// An HTTP mock's kind mismatch is said as it always was (enterprise's mock
+// check quotes it); a gRPC one's names its own kinds.
+func TestFaultKindMismatchWording(t *testing.T) {
+	f := &Fault{Kind: FaultReset}
+	if got, want := FaultKindMismatch(HTTP, f), "an HTTP mock with a fault is written as kind HttpFault, not Http, so that a keploy that knows no faults skips it instead of serving its head as a whole answer; change its kind, or re-record it"; got != want {
+		t.Errorf("HTTP: %q\nwant %q", got, want)
+	}
+	if got, want := FaultKindMismatch(GRPC_EXPORT, f), "a gRPC mock with a fault is written as kind GrpcFault, not gRPC, so that a keploy that knows no gRPC faults skips it instead of serving its messages as a whole answer; change its kind, or re-record it"; got != want {
+		t.Errorf("gRPC: %q\nwant %q", got, want)
+	}
+}
+
+// OpenAtStop round-trips through YAML and BSON, is omitted when false, survives
+// LeavePayloadOnDisk, and is tolerated by a legacy YAML reader whose Fault
+// struct has no open_at_stop field.
+func TestFaultOpenAtStopRoundTripAndLegacyReader(t *testing.T) {
+	want := Fault{
+		Kind:       FaultTimeout,
+		OpenAtStop: true,
+		Observed:   "no answer by the recording's end",
+	}
+	raw, err := yaml.Marshal(want)
+	if err != nil {
+		t.Fatalf("yaml.Marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), "open_at_stop: true") {
+		t.Fatalf("yaml missing open_at_stop: true:\n%s", raw)
+	}
+	var got Fault
+	if err := yaml.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("yaml.Unmarshal: %v", err)
+	}
+	if got != want {
+		t.Fatalf("yaml round trip = %+v, want %+v", got, want)
+	}
+
+	plainRaw, err := yaml.Marshal(Fault{Kind: FaultTimeout})
+	if err != nil {
+		t.Fatalf("yaml.Marshal plain: %v", err)
+	}
+	if strings.Contains(string(plainRaw), "open_at_stop") {
+		t.Fatalf("plain timeout fault unexpectedly wrote open_at_stop:\n%s", plainRaw)
+	}
+
+	// Legacy reader: a Fault struct without OpenAtStop decodes leniently and
+	// sees a plain timeout fault.
+	type legacyFault struct {
+		Kind          FaultKind     `yaml:"kind"`
+		AfterHead     bool          `yaml:"after_head,omitempty"`
+		BodyBytes     int64         `yaml:"body_bytes,omitempty"`
+		ContentLength int64         `yaml:"content_length,omitempty"`
+		Chunked       bool          `yaml:"chunked,omitempty"`
+		AppEndedFirst bool          `yaml:"app_ended_first,omitempty"`
+		Delay         time.Duration `yaml:"delay,omitempty"`
+		Observed      string        `yaml:"observed,omitempty"`
+		Messages      int           `yaml:"messages,omitempty"`
+	}
+	var old legacyFault
+	if err := yaml.Unmarshal(raw, &old); err != nil {
+		t.Fatalf("legacy yaml.Unmarshal failed: %v", err)
+	}
+	if old.Kind != FaultTimeout || old.AfterHead || old.AppEndedFirst || old.Observed != want.Observed {
+		t.Fatalf("legacy decode = %+v, want Kind=timeout without AfterHead/AppEndedFirst", old)
+	}
+
+	// BSON round trip.
+	b, err := bson.Marshal(want)
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+	var gotBSON Fault
+	if err := bson.Unmarshal(b, &gotBSON); err != nil || gotBSON != want {
+		t.Fatalf("bson round trip = %+v (%v), want %+v", gotBSON, err, want)
+	}
+	if _, err := bson.Raw(b).LookupErr("open_at_stop"); err != nil {
+		t.Fatalf("bson missing open_at_stop key: %v", err)
+	}
+
+	// Lazy payload copy (LeavePayloadOnDisk) preserves OpenAtStop and FaultServed.
+	recorded := payloadMocks()
+	src := &fileSource{recorded: recorded}
+	m := recorded["http"]()
+	m.Name = "mock-3"
+	m.Spec.Fault = &want
+	m.DeriveLifetime()
+	m.LeavePayloadOnDisk(src, PayloadAt{Name: "http"})
+	if got := m.FaultOf(); got == nil || *got != want {
+		t.Fatalf("on-disk FaultOf() = %+v, want %+v", got, want)
+	}
+	if got, wantLine := m.FaultServed(), "mock-3: open when the recording stopped: no answer, held until the application closed, as recorded"; got != wantLine {
+		t.Fatalf("on-disk FaultServed() = %q, want %q", got, wantLine)
 	}
 }

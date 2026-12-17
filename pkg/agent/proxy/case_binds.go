@@ -3,6 +3,7 @@ package proxy
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
@@ -83,21 +84,49 @@ func (c *caseBinds) pair(live *models.HTTPReq, body bool) (test string, rec lear
 	return c.test, c.cases[i], c.binds[i], true
 }
 
+// requestTakerCheckBox wraps the ingress request-taker check for atomic storage.
+type requestTakerCheckBox struct{ has func() bool }
+
+// SetRequestTakerCheck installs a check reporting whether the agent's ingress
+// proxy has a request taker wired. When installed and returning false,
+// setCaseBinds notes unbound request-bound variables as missing a request taker
+// rather than claiming no request of the test reached the application.
+func (p *Proxy) SetRequestTakerCheck(fn func() bool) {
+	if fn == nil {
+		p.requestTakerCheck.Store(nil)
+		return
+	}
+	p.requestTakerCheck.Store(&requestTakerCheckBox{has: fn})
+}
+
+func (p *Proxy) hasRequestTaker() bool {
+	if b := p.requestTakerCheck.Load(); b != nil && b.has != nil {
+		return b.has()
+	}
+	return true
+}
+
 // setCaseBinds gives the requests that reach the application from now
 // test's recorded requests to pair with (caseBinds), and notes each
 // variable bound at one as not bound until its request pairs, in test's
 // scope as it begins (MockManager.NoteExactTestAtOpen: the agent gives a
 // test's cases before it opens the test's view): one whose request never
-// comes misses saying so.
+// comes misses saying so. When the agent's ingress proxy has no request taker
+// wired, the note says so instead of blaming the test.
 func (p *Proxy) setCaseBinds(test string, cases []models.ClientCase) {
 	p.caseBinds.set(test, cases)
 	m := p.getMockManager()
 	if m == nil {
 		return
 	}
+	hasTaker := p.hasRequestTaker()
 	notes := map[string]string{}
 	for _, c := range cases {
 		for _, b := range c.Binds {
+			if !hasTaker {
+				notes[b.Name] = fmt.Sprintf("the test binds it at test case %s's request, at %s, and this agent has no request taker wired to read the test's requests", c.Name, b.Place)
+				continue
+			}
 			notes[b.Name] = fmt.Sprintf("the test binds it at test case %s's request, at %s, and no request of the test reached the application in that test case's place before this call", c.Name, b.Place)
 		}
 	}
@@ -110,9 +139,9 @@ func (p *Proxy) setCaseBinds(test string, cases []models.ClientCase) {
 // read live's body, which then binds nothing at a place in it. A variable
 // it cannot bind is noted with why in the test's scope
 // (MockManager.NoteExactTest).
-func (p *Proxy) bindCase(live *models.HTTPReq, unread string) {
+func (p *Proxy) bindCase(live *models.HTTPReq, unread string, at time.Time) {
 	if bind := p.pairCase(live, unread); bind != nil {
-		bind(live, unread)
+		bind(live, unread, at)
 	}
 }
 
@@ -134,13 +163,13 @@ func atHead(rec *models.HTTPReq, place string) bool {
 // still coming, it binds the variables bound in its URL and headers
 // (atHead) and notes the others; called again once keploy has the body, it
 // binds those, and leaves the ones it bound.
-func (p *Proxy) pairCase(live *models.HTTPReq, unread string) func(*models.HTTPReq, string) {
+func (p *Proxy) pairCase(live *models.HTTPReq, unread string) func(*models.HTTPReq, string, time.Time) {
 	test, rec, binds, ok := p.caseBinds.pair(live, unread == "")
 	if !ok {
 		return nil
 	}
 	bound := make([]bool, len(binds))
-	return func(live *models.HTTPReq, unread string) {
+	return func(live *models.HTTPReq, unread string, at time.Time) {
 		m := p.getMockManager()
 		if m == nil {
 			return
@@ -150,12 +179,18 @@ func (p *Proxy) pairCase(live *models.HTTPReq, unread string) func(*models.HTTPR
 				continue
 			}
 			value, why := "", "keploy could not read it: "+unread
+			var recLeaf, liveLeaf learn.Leaf
+			var whole bool
 			if unread == "" || atHead(rec.Req, b.Place) {
-				value, why = httpint.RequestPlace(rec.Req, live, b.Place, b.Recorded)
+				value, recLeaf, liveLeaf, whole, why = httpint.RequestPlaceLeaf(rec.Req, live, b.Place, b.Recorded)
 			}
 			if why == "" {
 				bound[i] = true
-				binding := models.VariableBinding{Name: b.Name, Value: value, Recorded: b.Recorded, Mock: "test case " + rec.Name, Place: "request " + b.Place}
+				clockForm := ""
+				if whole && rec.Req != nil {
+					clockForm = p.learnTracker.TestClockBindForm(recLeaf, liveLeaf, rec.Req.Timestamp, at)
+				}
+				binding := models.VariableBinding{Name: b.Name, Value: value, Recorded: b.Recorded, Mock: "test case " + rec.Name, Place: "request " + b.Place, ClockForm: clockForm, TimeByForm: clockForm != "" && m.TimeForm()}
 				if err := m.GiveExactTest(test, binding); err != nil {
 					p.warnCaseBind(test, rec.Name, b, err.Error())
 				}
