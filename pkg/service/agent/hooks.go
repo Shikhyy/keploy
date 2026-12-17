@@ -26,15 +26,14 @@ type AgentHooks interface {
 	SetFreezeAnchor(ctx context.Context, anchor time.Time) error
 }
 
-// AppStartHook is an optional AgentHooks capability: AppStartsAnew is told,
-// under the proven switch, that keploy starts the application anew for the
-// test set testSetID (no process of an earlier application runs on), after
-// the set's mocks are stored and before the application starts, with first,
-// the earliest instant one of the set's test cases was recorded at (zero for
-// none). Hooks that keep the app's clock from moving back (the enterprise
-// time-freeze) drop what an earlier application read: a new process has read
-// no instant. It is not told again to an agent that restarts under the
-// running application.
+// AppStartHook is an optional AgentHooks capability: AppStartsAnew is told
+// that keploy starts the application anew for the test set testSetID (no
+// process of an earlier application runs on), after the set's mocks are
+// stored and before the application starts, with first, the earliest instant
+// one of the set's test cases was recorded at (zero for none). Hooks that
+// keep the app's clock from moving back (the enterprise time-freeze) drop
+// what an earlier application read: a new process has read no instant. It is
+// not told again to an agent that restarts under the running application.
 type AppStartHook interface {
 	AppStartsAnew(ctx context.Context, testSetID string, first time.Time) error
 }
@@ -48,6 +47,27 @@ type AppStartHook interface {
 // (models.NoTimelineHooks); 404 is an agent older than the route.
 type ClockRunTaker interface {
 	TakeClockRun(ctx context.Context, run string) error
+}
+
+// SimulateReanchorHook is an optional AgentHooks capability: ReanchorSimulate
+// re-anchors the app's clock for the same in-flight test case immediately
+// before its request is written when the gap since BeforeSimulate exceeded a
+// small bound. It returns reanchored=true only when the clock was actually
+// moved; an intentional refusal (e.g. gaveUp, opt-out, already ended) returns
+// (false, nil) so the route answers {"reanchored":false} and the CLI preserves
+// the original freeze-to-send lag origin. Hooks that do not implement it answer
+// /hooks/before-simulate with Reanchor=true as 501 Not Implemented rather than
+// re-running BeforeSimulate.
+type SimulateReanchorHook interface {
+	ReanchorSimulate(ctx context.Context, t time.Time, testSetID string, tcName string) (reanchored bool, err error)
+}
+
+// AfterSimulateLagHook is an optional AgentHooks capability:
+// AfterSimulateWithLag runs AfterSimulate while also reporting the measured
+// real elapsed lag between the final clock set and the request write so time
+// freeze diagnostics can include send-window stalls alongside start clamps.
+type AfterSimulateLagHook interface {
+	AfterSimulateWithLag(ctx context.Context, testSetID string, tcName string, sendLag time.Duration) error
 }
 
 // AppClockReader is an optional AgentHooks capability: AppClock is the
@@ -96,6 +116,17 @@ type AppClockRunReader interface {
 // keploy after.
 type AppClockShownReader interface {
 	AppClockShown(from, to time.Time) ([]learn.Span, bool)
+}
+
+// TestClockShownReader is an optional AgentHooks capability, beside
+// AppClockShownReader: TestClockShown is what the test process's patched clock
+// showed between the real instants from and to, as the hooks moved it; false
+// where the test binary does not run on keploy's patched clock or the clock
+// cannot be read between those instants. The agent hands it to the proxy
+// (coreAgent.TestClockShownSetter) so values a client test read from its
+// patched clock become clock places (T2 type and format check).
+type TestClockShownReader interface {
+	TestClockShown(from, to time.Time) ([]learn.Span, bool)
 }
 
 // BackgroundClockReader is an optional AgentHooks capability, for the
@@ -159,6 +190,15 @@ func (h *StartupHooks) GetArgs(ctx context.Context) []string { return nil }
 // timeline answers 501, and the client takes that as nothing to hand.
 type ClockRunStarter interface {
 	ClockRun(ctx context.Context) string
+}
+
+// AgentReadyNotifier is an optional StartupHook capability: AgentReady is
+// called with the agent's base URI whenever the client finishes setting up an
+// agent (initially, at session start, and after a compose agent restart), so
+// downstream hooks can deliver per-run state such as the app container ID to
+// that agent.
+type AgentReadyNotifier interface {
+	AgentReady(ctx context.Context, agentURI string)
 }
 
 var StartupAgentHook StartupHook = &StartupHooks{}

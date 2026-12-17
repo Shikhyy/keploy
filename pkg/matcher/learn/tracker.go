@@ -175,6 +175,10 @@ type Tracker struct {
 	// instants, a span per run of it (SetAppClockShown), nil where the
 	// hooks tell none.
 	appClockShown func(from, to time.Time) ([]Span, bool)
+	// testClockShown is what the test process's patched clock showed between
+	// two real instants (SetTestClockShown), nil where the test binary does
+	// not run on keploy's patched clock.
+	testClockShown func(from, to time.Time) ([]Span, bool)
 	// servedAt are the store's serves of the running set's data-plane mocks,
 	// in the order of the real instants it served them at (servedIn), each
 	// with the instant its call reached keploy. NewSet forgets them.
@@ -840,7 +844,9 @@ func (t *Tracker) IncomingComing(live *models.HTTPReq, at time.Time, passed func
 	if !ok {
 		return nil
 	}
-	t.incoming[k].coming = &comingRequest{head: headPlace(c, live, at), passed: passed}
+	head := headPlace(c, live, at)
+	t.markTestClockLocked(&head, nil, at)
+	t.incoming[k].coming = &comingRequest{head: head, passed: passed}
 	gen := t.incomingGen
 	var once sync.Once
 	return func(live *models.HTTPReq, unread string, words *RequestWords) {
@@ -848,7 +854,13 @@ func (t *Tracker) IncomingComing(live *models.HTTPReq, at time.Time, passed func
 			t.mu.Lock()
 			defer t.mu.Unlock()
 			if t.incomingGen == gen && k < len(t.incoming) {
-				t.incoming[k] = incomingPlace(c, live, unread, t.keepWordsLocked(unread, words), at)
+				e := incomingPlace(c, live, unread, t.keepWordsLocked(unread, words), at)
+				doneAt := time.Now()
+				if doneAt.Before(at) {
+					doneAt = at
+				}
+				t.markTestClockLocked(&e, live, doneAt)
+				t.incoming[k] = e
 			}
 		})
 	}
@@ -869,7 +881,9 @@ func (t *Tracker) pairIncomingLocked(live *models.HTTPReq, unread string, words 
 	}
 	t.cases.used[i] = true
 	c = t.cases.cases[i]
-	t.incoming = append(t.incoming, incomingPlace(c, live, unread, t.keepWordsLocked(unread, words), at))
+	e := incomingPlace(c, live, unread, t.keepWordsLocked(unread, words), at)
+	t.markTestClockLocked(&e, live, at)
+	t.incoming = append(t.incoming, e)
 	return len(t.incoming) - 1, c, true
 }
 
@@ -2165,11 +2179,76 @@ func (t *Tracker) PlaceName(n uint64, p Place, reserved map[string]bool) (string
 	return t.Name(n, p.Mock, p.Var, reserved)
 }
 
+// PeekName returns the variable name Name would assign for (n, mock, place)
+// without mutating t, avoiding any name already in extraTaken. Used when
+// probing tied candidates before adopting one so discarded candidates never
+// reserve names or shift later "-2" suffixes.
+func (t *Tracker) PeekName(n uint64, mock, place string, reserved, extraTaken map[string]bool) (string, bool) {
+	if t == nil {
+		name := varName(place)
+		for i := 2; reserved[name] || extraTaken[name]; i++ {
+			name = varName(place) + "-" + strconv.Itoa(i)
+		}
+		return name, true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if n < t.setEpoch {
+		return "", false
+	}
+	key := mock + "\x00" + place
+	if name, ok := t.runNames[key]; ok {
+		return name, !reserved[name]
+	}
+	if t.epoch != n {
+		return "", false
+	}
+	if name, ok := t.names[key]; ok {
+		return name, true
+	}
+	return t.freeExtra(varName(place), reserved, t.taken, extraTaken), true
+}
+
+// PeekRunName returns the run variable name RunName would assign for
+// (n, mock, place) without mutating t, avoiding any name in extraTaken.
+func (t *Tracker) PeekRunName(n uint64, mock, place string, reserved, extraTaken map[string]bool) (string, bool) {
+	if t == nil {
+		name := runPrefix + varName(place)
+		for i := 2; reserved[name] || extraTaken[name]; i++ {
+			name = runPrefix + varName(place) + "-" + strconv.Itoa(i)
+		}
+		return name, true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if n < t.setEpoch {
+		return "", false
+	}
+	key := mock + "\x00" + place
+	if name, ok := t.runNames[key]; ok {
+		return name, !reserved[name]
+	}
+	return t.freeExtra(runPrefix+varName(place), reserved, t.setTaken, extraTaken), true
+}
+
+// PeekPlaceName is the read-only counterpart of PlaceName.
+func (t *Tracker) PeekPlaceName(n uint64, p Place, reserved, extraTaken map[string]bool) (string, bool) {
+	if p.Run {
+		return t.PeekRunName(n, p.Mock, p.Var, reserved, extraTaken)
+	}
+	return t.PeekName(n, p.Mock, p.Var, reserved, extraTaken)
+}
+
 // free is a name beginning with base that none of reserved, the run's names
 // and taken holds. t.mu is held.
 func (t *Tracker) free(base string, reserved, taken map[string]bool) string {
+	return t.freeExtra(base, reserved, taken, nil)
+}
+
+// freeExtra is free, also avoiding any name in extraTaken. t.mu is held.
+func (t *Tracker) freeExtra(base string, reserved, taken, extraTaken map[string]bool) string {
 	name := base
-	for i := 2; taken[name] || t.runTaken[name] || reserved[name]; i++ {
+	for i := 2; taken[name] || t.runTaken[name] || reserved[name] || extraTaken[name]; i++ {
 		name = base + "-" + strconv.Itoa(i)
 	}
 	return name

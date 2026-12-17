@@ -169,10 +169,14 @@ jobs:
       # none (started detached or as a service), two sends at once included.
       # And the check every command makes that its working directory is
       # still there (GetLastDirectory), which must answer the directory a
-      # Windows run is in. Only these tests of ./utils/ run here: the package
-      # as a whole has not been shown to pass on Windows.
-      - name: Test the Windows stop, working directory, and child console pipe (amd64)
-        run: go test -count=1 -v -run "TestTheWindowsStopSaysItKilled|TestOnWindowsKeploysStopReaches|TestGetLastDirectory|TestChildConsoleWindowsDrainsWithoutWaitingForAGrandchildHoldingThePipe|TestChildConsoleWindowsPipeHasOwnerOnlyDACLAndReadAttributes" ./utils/
+      # Windows run is in, plus the DNS port allocator's real-socket tests
+      # (Windows assigns TCP and UDP :0 sequentially from separate cursors,
+      # so TestGetAvailableDNSPortSkipsContiguousUDPBlock only proves the
+      # sequential-cursor regression when it runs on Windows). Only these
+      # tests of ./utils/ run here: the package as a whole has not been shown
+      # to pass on Windows.
+      - name: Test the Windows stop, ConPTY, working directory, child console pipe, and DNS port allocation (amd64)
+        run: go test -count=1 -v -run "TestTheWindowsStopSaysItKilled|TestOnWindowsKeploysStopReaches|TestConPTY|TestVTFilter|TestGetLastDirectory|TestChildConsoleWindowsDrainsWithoutWaitingForAGrandchildHoldingThePipe|TestChildConsoleWindowsPipeHasOwnerOnlyDACLAndReadAttributes|TestGetAvailableDNSPortSkipsContiguousUDPBlock|TestTheOSsPickForADNSPortIsFreeOverUDP|TestADNSPortHeldOverUDPAloneIsMovedOff|TestADNSPortsProbeBindsUDPBesideTCP|TestTheDNSPickersProbeOverUDPToo" ./utils/
         shell: cmd
 
       # The agent's start on Windows, which has no PTY: what the command
@@ -238,8 +242,17 @@ jobs:
       # checks that the agent names the child; the exported-reads row reads
       # a claiming child as a conformance check of an integration does
       # (CallerPID, ProcStart, ProcAlive), while it runs and once it exited.
-      - name: Test the claim's process reads (amd64)
-        run: go test -count=1 -run "TestTheClaimReadsTheCallerFromTheConnection|TestTheExportedReads|TestCallerPID|TestSameEndpoint|TestTCPOwnerOnWindows|TestTheWindowsTCP|TestWindowsProc|TestDescendsByCreation" ./pkg/agent/routes/ ./pkg/service/agent/
+      - name: Test the claim's process reads and request-taker wiring (amd64)
+        run: go test -count=1 -run "TestTheClaimReadsTheCallerFromTheConnection|TestTheExportedReads|TestCallerPID|TestSameEndpoint|TestTCPOwnerOnWindows|TestTheWindowsTCP|TestWindowsProc|TestDescendsByCreation|TestAgentNewWiresRequestTakerCheckFromIngress" ./pkg/agent/routes/ ./pkg/service/agent/
+        shell: cmd
+
+      # Windows passive TCP listener ownership (GetExtendedTcpTable), process
+      # lineage (Toolhelp32 + creation FILETIME), executable lookup
+      # (QueryFullProcessImageName), shared winproc helpers, and child-app
+      # serveTreeListener live routing (including IPV6_V6ONLY non-match and
+      # unnamed-caller warnings). Runs with no elevation.
+      - name: Test Windows listener ownership, lineage, and shared winproc helpers (amd64)
+        run: go test -count=1 ./pkg/agent/winproc/ && go test -count=1 -run "^(TestWindowsListenerOwnerFindsThisProcessPassively|TestWindowsListenerOwnerRespectsIPv6Only|TestWindowsDescendsChildGrandchildAndProgramOf|TestWindowsServeTreeListenerRoutesChildAppToLiveHandler|TestCaseBindsNotesMissingRequestTakerInsteadOfBlamingTest|TestUnnamedCallerGuidancePerOS)$" ./pkg/agent/proxy/
         shell: cmd
 
       # The proxy's count of its accepts on Windows. listenerDrops is 0 here:
@@ -290,28 +303,17 @@ jobs:
         run: go test -count=1 -v -run "TestAnAgentEndsWhenTheClientThatStartedItIsKilled|TestOnWindows" ./cli/
         shell: cmd
 
-      # keploy's CA trust on Windows, the rows that need no standard user:
-      # the reads of the user's and the machine's ROOT stores (each store's
-      # first and last certificate is found, a fresh one is not), certutil's
-      # exit for a session that cannot show the trust prompt, and the check
-      # that alone lets a run change the machine's trust. This runner's user
-      # is an administrator (KEPLOY_ROW_TOKEN_ELEVATED=1): that check must
-      # say so, and must say no on a thread impersonating the same token
-      # restricted to Administrators deny-only, which still reports
-      # TokenElevation. certutil's ERROR_CANCELLED exit code, as cmd passes
-      # one on, is read as a No (a real click on No is not driven here; the
-      # rows that a No adds keploy's CA to no store run on Linux, through the
-      # store seam); the removal failures Windows' prompt names; and the sweep of the retired "My Custom CA": the user's own
-      # ROOT store is listed apart from the machine's roots its view takes
-      # in, and an elevated sweep removes that CA from the machine's store and
-      # leaves another certificate of its subject. The
-      # rows that run as a standard user with no desktop need a second
-      # account: they run where one exists, with
-      # KEPLOY_ROW_NO_DESKTOP_STANDARD_USER=1.
+      # keploy's CA trust and zero-store guarantees on Windows:
+      # the reads of the user's and the machine's ROOT stores, token elevation
+      # checks (administrator vs restricted Administrators deny-only), the
+      # removal error diagnostics for `keploy ca clean`, the elevated sweep of
+      # the retired "My Custom CA" from LocalMachine\Root, and the zero-store
+      # guarantee that SetupCA leaves CurrentUser\Root, LocalMachine\Root, and
+      # %LOCALAPPDATA%\Keploy\ca untouched.
       # Only these rows of ./pkg/agent/proxy/tls/ run here (see the first test
       # step for why).
       - name: Test keploy's CA trust (amd64)
-        run: go test -count=1 -v -run "TestOnWindowsTheRootStoresAreReadForTheCAsTheyHold|TestOnWindowsCertutilsNotSupportedExitIsANoTrustPrompt|TestOnWindowsTokenElevatedReadsTheRunsToken|TestOnWindowsATokenWithAdministratorsDenyOnlyIsNotElevated|TestOnWindowsCertutilsCancelledExitIsAUserNo|TestOnWindowsRemovalErrorsNameWhatThePromptRefused|TestOnWindowsTheRootStoresAreListedForTheSweep|TestOnWindowsAnElevatedSweepRemovesOnlyTheRetiredCAFromTheMachineStore" ./pkg/agent/proxy/tls/
+        run: go test -count=1 -v -run "TestOnWindowsTokenElevatedReadsTheRunsToken|TestOnWindowsATokenWithAdministratorsDenyOnlyIsNotElevated|TestOnWindowsRemovalErrorsNameWhatThePromptRefused|TestOnWindowsTheRootStoresAreListedForTheSweep|TestOnWindowsAnElevatedSweepRemovesOnlyTheRetiredCAFromTheMachineStore|TestOnWindowsSetupCANeverInstallsIntoStoresOrKeyDir|TestDefaultBundlePaths_ExcludesUnixPathsOnWindows|TestOnWindowsPlantedUnixBundlePathIsIgnored|TestOnWindowsPlantedUnixAnchorDirNeverRunsRefreshTool|TestWindowsStore" ./pkg/agent/proxy/tls/
         shell: cmd
         env:
           KEPLOY_ROW_TOKEN_ELEVATED: "1"

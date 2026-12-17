@@ -144,10 +144,69 @@ func IsCaptureID(name string) bool {
 // times are its GrpcReq's and GrpcResp's, any other's its HTTPReq's and
 // HTTPResp's.
 func TestCaseWindow(tc *TestCase) (time.Time, time.Time) {
+	if tc == nil {
+		return time.Time{}, time.Time{}
+	}
 	if tc.Kind == GRPC_EXPORT {
 		return tc.GrpcReq.Timestamp, tc.GrpcResp.Timestamp
 	}
 	return tc.HTTPReq.Timestamp, tc.HTTPResp.Timestamp
+}
+
+// IsInvertedWindow reports whether both start and end are non-zero and end's
+// wall-clock reading precedes start's (stripping any monotonic clock reading
+// via Round(0)). Wall-clock comparison is used intentionally because
+// timestamps serialized over the agent stream or persisted to YAML carry only
+// wall-clock readings; in-memory syncMock range helpers (heldRangeLocked,
+// sentClaimRangeLocked, revokeReaching) use Before/After directly and also
+// clamp lo/hi independently for defense in depth.
+func IsInvertedWindow(start, end time.Time) bool {
+	return !start.IsZero() && !end.IsZero() && end.Round(0).Before(start.Round(0))
+}
+
+// ReconcileMonotonicEnd repairs an end timestamp whose wall-clock reading
+// stepped behind start's while Go's monotonic clock proves end did not precede
+// start.
+//
+// Go's time.Now reads wall and monotonic clocks separately, and NTP/VM host
+// adjustments can step wall time backwards between two readings taken in causal
+// order (including across goroutines). When both start and end carry monotonic
+// readings and !end.Before(start), yet IsInvertedWindow(start, end) is true
+// (wall-clock inversion), start.Add(end.Sub(start)) preserves end's exact
+// monotonic reading and elapsed duration while producing a non-inverted
+// wall-clock timestamp so Capture, syncMock, and serialized YAML/stream windows
+// never drop a monotonically-ordered exchange.
+//
+// When end genuinely precedes start (monotonic end.Before(start), or either
+// timestamp lacks a monotonic reading so Before falls back to wall-clock
+// order), end is returned unchanged so fail-closed guards still reject genuine
+// inversions.
+func ReconcileMonotonicEnd(start, end time.Time) time.Time {
+	if IsInvertedWindow(start, end) && !end.Before(start) {
+		return start.Add(end.Sub(start))
+	}
+	return end
+}
+
+// ReconcileTestCaseWindow returns TestCaseWindow(tc) after reconciling any
+// wall-clock step backward that Go's monotonic clock proves non-inverted,
+// updating tc's response timestamp in place when reconciled so serialized
+// YAML/stream timestamps agree with monotonic order.
+func ReconcileTestCaseWindow(tc *TestCase) (time.Time, time.Time) {
+	start, end := TestCaseWindow(tc)
+	if tc == nil {
+		return start, end
+	}
+	reconciled := ReconcileMonotonicEnd(start, end)
+	if IsInvertedWindow(start, end) && !IsInvertedWindow(start, reconciled) {
+		if tc.Kind == GRPC_EXPORT {
+			tc.GrpcResp.Timestamp = reconciled
+		} else {
+			tc.HTTPResp.Timestamp = reconciled
+		}
+		return start, reconciled
+	}
+	return start, end
 }
 
 // MockName constants for the PostgresV3 parser. The integrations-side
@@ -178,6 +237,35 @@ const (
 // N, so it lives here as the single source of truth. Fixed in code rather than
 // exposed as a flag — change here to retune.
 const StartupMockTestCaseWindow = 5
+
+// BootEpochMetadataKey is the Spec.Metadata key carrying the monotonic
+// per-container boot epoch (0, 1, 2, ...) observed when the mock was recorded.
+// When an app container crashes during cold start and is restarted by the
+// runtime before serving tests, each new container instance gets a higher boot
+// epoch so replay's startup tier prefers the last recorded boot and falls back
+// to earlier boots only when the last boot has no match.
+//
+// Scope: epochs are tracked per (pod, container) by the recorder for the
+// lifetime of the node-agent process (resetting to 0 if the agent restarts)
+// and compared across a single test set's mocks (stored per recorded pod).
+const BootEpochMetadataKey = "keploy.boot_epoch"
+
+// BootEpochOf returns the non-negative recorded boot epoch of m from
+// Spec.Metadata[BootEpochMetadataKey], or 0 when absent, empty, or invalid.
+func BootEpochOf(m *Mock) int {
+	if m == nil || len(m.Spec.Metadata) == 0 {
+		return 0
+	}
+	raw := strings.TrimSpace(m.Spec.Metadata[BootEpochMetadataKey])
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
 
 type Mock struct {
 	Version      Version      `json:"Version,omitempty" bson:"Version,omitempty"`
@@ -244,10 +332,11 @@ type Mock struct {
 	// secret-protection obfuscator.
 	Noise []string `json:"Noise,omitempty" bson:"noise,omitempty" yaml:"noise,omitempty"`
 
-	// responseHydrator lazily loads an elided response (HTTPResp/MongoResponses)
-	// at serve time; set only for spilled per-test mocks by the agent disk store.
-	// Unexported so gob ignores it — never crosses the wire or a recording.
-	responseHydrator func() (*HTTPResp, []MongoResponse, error)
+	// spilled lazily loads an elided response (HTTPResp/MongoResponses) at
+	// serve time and carries pre-computed served-body byte length and digest;
+	// set only for spilled mocks by the agent disk store. Unexported so gob
+	// ignores it — never crosses the wire or a recording.
+	spilled *spilledResp
 
 	// storedSize is the bytes the agent's disk store keeps the mock in, its
 	// record and its parked response together, set by the store as it reads
@@ -276,7 +365,26 @@ func (m *Mock) MarkPooled() {
 
 // SetResponseHydrator installs the lazy response loader (agent disk-residency).
 func (m *Mock) SetResponseHydrator(fn func() (*HTTPResp, []MongoResponse, error)) {
-	m.responseHydrator = fn
+	if m == nil {
+		return
+	}
+	if fn == nil {
+		if m.spilled == nil || !m.spilled.hasMeta {
+			m.spilled = nil
+			return
+		}
+		cp := *m.spilled
+		cp.hydrate = nil
+		m.spilled = &cp
+		return
+	}
+	next := &spilledResp{hydrate: fn}
+	if m.spilled != nil && m.spilled.hasMeta {
+		next.bytes = m.spilled.bytes
+		next.digest = m.spilled.digest
+		next.hasMeta = true
+	}
+	m.spilled = next
 }
 
 // SetStoredSize records the bytes the agent's disk store keeps m in: its
@@ -291,7 +399,18 @@ func (m *Mock) SetStoredSize(n int64) { m.storedSize = n }
 func (m *Mock) StoredSize() int64 { return m.storedSize }
 
 // HasSpilledResponse reports whether the response is elided (needs hydration).
-func (m *Mock) HasSpilledResponse() bool { return m.responseHydrator != nil }
+func (m *Mock) HasSpilledResponse() bool {
+	return m != nil && m.spilled != nil && m.spilled.hydrate != nil
+}
+
+// MarkMessageDelivery records that m carries a broker message delivery
+// (IsMessageDelivery), preserved when the agent's on-disk store spills m's
+// response body out of memory.
+func (m *Mock) MarkMessageDelivery() {
+	if m != nil {
+		m.TestModeInfo.messageDeliveryState = deliveryYes
+	}
+}
 
 // IsAsync reports whether this mock is async-egress — i.e. it carries an
 // AsyncMeta block. Presence of the block IS the signal (see AsyncMeta); this
@@ -302,11 +421,10 @@ func (m *Mock) IsAsync() bool { return m.Spec.Async != nil }
 // HydrateResponse loads an elided response into Spec; no-op if not spilled, so
 // serve paths can call it unconditionally before reading the response.
 func (m *Mock) HydrateResponse() error {
-	fn := m.responseHydrator
-	if fn == nil {
+	if m == nil || m.spilled == nil || m.spilled.hydrate == nil {
 		return nil
 	}
-	httpResp, mongoResp, err := fn()
+	httpResp, mongoResp, err := m.spilled.hydrate()
 	if err != nil {
 		return err
 	}
@@ -316,7 +434,15 @@ func (m *Mock) HydrateResponse() error {
 	if mongoResp != nil {
 		m.Spec.MongoResponses = mongoResp
 	}
-	m.responseHydrator = nil
+	if s := m.spilled; s != nil && s.hasMeta {
+		m.spilled = &spilledResp{
+			bytes:   s.bytes,
+			digest:  s.digest,
+			hasMeta: true,
+		}
+	} else {
+		m.spilled = nil
+	}
 	return nil
 }
 
@@ -335,6 +461,17 @@ func (m *Mock) HydrateResponse() error {
 type TestModeInfo struct {
 	ID         int  `json:"Id,omitempty" bson:"Id,omitempty"`
 	IsFiltered bool `json:"isFiltered,omitempty" bson:"isFiltered,omitempty"`
+
+	// IsSessionMapped marks an unfiltered/session mock that was promoted from
+	// the test-set worker scope (worker-rule: or curation-background) via
+	// ServeAsSession. In mapping mode, FilterConfigMocksMappingNoDeepCopy,
+	// applyMappingDeltaLocked, and UnfilteredWindow treat IsSessionMapped
+	// mocks as IsFiltered=true once per set without copying every worker mock
+	// name into every test's MockMapping (avoiding O(T*C) bloat and per-test
+	// delta flips). Sits in IsFiltered's padding before LoadSeq so Mock stays
+	// in its 640 B size class. Runtime-only, untagged; carried over gob between
+	// CLI and agent like LoadSeq and Lifetime.
+	IsSessionMapped bool `json:"-" bson:"-"`
 
 	// LoadSeq is the mock's place, counted from 1, in the set the agent's
 	// mock stream handed it (Agent.StoreMocksStream): the order the client
@@ -410,6 +547,32 @@ type TestModeInfo struct {
 	// like the fields above. It sits in IsStartup's padding, which leaves room
 	// for RepeatRead: a Mock stays in its size class.
 	Concurrent bool `json:"-" bson:"-"`
+
+	// readThroughState caches the result of ReadThroughKey validation for
+	// readThrough-tagged mocks at ingest (DeriveLifetime / MarkReadThrough)
+	// so repeated IsReadThrough calls avoid re-parsing JSON payloads.
+	// Unexported so json/bson/yaml/gob ignore it; sits in Concurrent's padding
+	// so Mock stays in the 640 B size class.
+	readThroughState uint8
+
+	// messageDeliveryState caches IsMessageDelivery at ingest (DeriveLifetime /
+	// MarkMessageDelivery) so hot consume paths avoid re-parsing large Kafka
+	// or SQS payloads, and so spilled on-disk mocks preserve delivery status.
+	// Unexported so json/bson/yaml/gob ignore it; sits in readThroughState's
+	// padding so Mock stays in the 640 B size class.
+	messageDeliveryState uint8
+
+	// IsAsyncLane marks an egress mock matched by a configured async lane
+	// (SyncMockManager.SetAsyncMatcher) at record ingest in AddMock.
+	// Record-side syncMock reapers preserve and emit these mocks across
+	// StaleHorizon, static-dedup pruning, and memory pressure without stamping
+	// Spec.Async early (downstream AsyncRecorder.BeforeMockInsert still owns
+	// Seq/AnchorAfter/AnchorPos assignment and unchanged-poll collapsing).
+	// Runtime-only, like IsStartup: excluded from YAML/JSON/BSON by struct
+	// tags and zeroed on gob encode/decode by clearRuntimeOnly. Sits in
+	// messageDeliveryState's trailing padding byte so Mock stays in the 640 B
+	// size class.
+	IsAsyncLane bool `json:"-" yaml:"-" bson:"-"`
 
 	// ServedIn is, on a copy exact serving serves an open test
 	// (KEPLOY_PROVEN), the number of that test's view; zero on every other mock. A
@@ -963,7 +1126,30 @@ type PostgresV3Response struct {
 	// or a fastpath function invocation, never both. nil/omit on
 	// non-FunctionCall invocations.
 	FunctionCall *PostgresV3FunctionCall `json:"functionCall,omitempty" yaml:"functionCall,omitempty" bson:"function_call,omitempty"`
+
+	// TimeZone, DateStyle and IntervalStyle are the session's settings
+	// of those names (as the server last reported them, in its
+	// ParameterStatus) when the server wrote these rows, recorded for
+	// an answer with a column the server sent in binary whose text they
+	// write: a timestamptz's (in TimeZone and DateStyle), a timestamp's
+	// and a date's (in DateStyle), an interval's (in IntervalStyle),
+	// alone or in an array, a range or a record. A replay asked for such
+	// a column in text writes it as the server would have in that
+	// session.
+	// PostgresV3SettingUnknown when a statement that may change the
+	// setting ran and the server had not yet reported its value again;
+	// "" when not recorded (a recording of an older keploy, an answer
+	// with no such column, a setting the server never reported), which a
+	// replay writes as before.
+	TimeZone      string `json:"timeZone,omitempty" yaml:"timeZone,omitempty" bson:"time_zone,omitempty"`
+	DateStyle     string `json:"dateStyle,omitempty" yaml:"dateStyle,omitempty" bson:"date_style,omitempty"`
+	IntervalStyle string `json:"intervalStyle,omitempty" yaml:"intervalStyle,omitempty" bson:"interval_style,omitempty"`
 }
+
+// PostgresV3SettingUnknown is a PostgresV3Response session setting the
+// recorder did not know when the server wrote the rows. No server takes
+// it for TimeZone, DateStyle or IntervalStyle.
+const PostgresV3SettingUnknown = "unknown"
 
 // PostgresV3Notice is one NoticeResponse ('N') message. Wire format
 // mirrors ErrorResponse — same field codes (S/V/C/M/D/H/P/W) but
@@ -1229,6 +1415,12 @@ type MockState struct {
 	// none, and a newer replay then finds such a test mock unconsumed: the
 	// agent and the CLI are one keploy.
 	DataPlane bool `json:"dataPlane,omitempty"`
+	// ReadThrough marks a mock served from the deduplicated session
+	// read-through tier (Spec.Metadata["readThrough"]=="true"). Read-through
+	// serves are reusable fallback cache-warming reads, never owned by a single
+	// test in mappings.yaml and never treated as an extra per-test dependency
+	// mismatch in streaming/obsolete checks.
+	ReadThrough bool `json:"readThrough,omitempty"`
 	// Variables carries the mock's variables (MockSpec.Variables) back from
 	// the agent under the proven switch, as ReqBodyNoise carries its learned
 	// noise: those the learn step of record's full round learned on it are
@@ -1250,6 +1442,17 @@ type MockState struct {
 	// (ExactServing.Concurrent), not as one of its own: whose call it was is
 	// settled at the set's end. An agent that predates it reports none.
 	Concurrent bool `json:"concurrent,omitempty"`
+	// ExcusedAbsentHeaders lists the sorted, deduplicated lowercased names of
+	// absent recorded outgoing headers that were excused when this mock was
+	// selected and served. Populated only on served mocks.
+	ExcusedAbsentHeaders []string `json:"excusedAbsentHeaders,omitempty"`
+	// ServedWithHeaderExcusal is true (scoped to the current drain) when this
+	// serve relied on a per-test ExcusedAbsentHeaderNames entry or the
+	// requestheader bucket. HTTP matchers suppress req_body_noise detection
+	// before consume when a header excusal was used; recordConsumeLocked also
+	// discards incoming ReqBodyNoise defensively if a caller sets this flag
+	// before consume.
+	ServedWithHeaderExcusal bool `json:"servedWithHeaderExcusal,omitempty"`
 	// LearnedAfterEnd says the parser that consumed the mock reported, after
 	// the test set's learn step ended (MockFilterParams.LearnEnded: a retry
 	// cycle, an out-of-order streaming pass), learning the copy exact serving
@@ -1362,8 +1565,9 @@ func (m *Mock) DeepCopy() *Mock {
 	}
 	c.Spec.learned = m.Spec.learned.clone()
 
-	// Carry the loader so tree copies can still hydrate their elided response.
-	c.responseHydrator = m.responseHydrator
+	// Carry the loader and spilled-response metadata so tree copies can still
+	// hydrate their elided response and report its digest.
+	c.spilled = m.spilled
 	c.onDisk = m.onDisk
 	c.storedSize = m.storedSize
 

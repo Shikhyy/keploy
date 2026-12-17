@@ -21,9 +21,10 @@ import (
 // swallow their errors at the build site, so a lookup miss is normal and
 // consumers must degrade rather than assume a hit.
 type mockDisplayInfo struct {
-	summary  string
-	protocol string
-	target   string
+	summary     string
+	protocol    string
+	target      string
+	destination string
 	// request is the mock's models.Mock.RequestFingerprint and recordedAt
 	// its request's time at record, for a mock whose payload is in memory.
 	request    string
@@ -41,7 +42,16 @@ type mockDisplayInfo struct {
 	// asynchronous output, placed at place (models.PlaceOf), which the release
 	// rule gives to the test whose window or gap after it holds it.
 	carryOver bool
-	place     time.Time
+	// messageDelivery: a broker message delivery (models.IsMessageDelivery,
+	// e.g. SQS ReceiveMessage with Messages, Kafka Fetch with records) that is
+	// spent once and never re-armed by the readiness gate.
+	messageDelivery bool
+	// testDriven: true when the mock represents a test-driven outgoing call
+	// suitable for default-mode unmade-call reporting (excludes reusable,
+	// carry-over, message deliveries, idle/undelivered mocks, and Kafka
+	// consumer-group / broker coordination calls such as OffsetFetch).
+	testDriven bool
+	place      time.Time
 	// fault is the mock's models.Mock.FaultServed: the line the set's
 	// summary says of it when the replay served it (logFaultsServed), "" for
 	// a mock whose answer ends in no fault.
@@ -182,6 +192,12 @@ func consumedOutsideAssertion(m models.MockState) bool {
 	if m.CreditTo != "" {
 		return true
 	}
+	// Session read-through mocks are reusable cache-warming reads shared across
+	// tests on cold replay pods; serving one must never mark a test OBSOLETE or
+	// count as an unexpected per-test dependency mismatch.
+	if m.ReadThrough {
+		return true
+	}
 	if provenswitch.On() {
 		return models.ExcludedFromDependencyAssertion(m.Kind) || ((m.Type == "config" || m.Type == "connection") && !m.DataPlane)
 	}
@@ -280,6 +296,7 @@ func buildDepResults(
 	}
 
 	var out []models.DepResult
+	var logNames []string
 	var missing []models.UnconsumedMock
 	consumedCount := 0
 	// missingOverflow counts the missing dependencies past depMissingRowCap.
@@ -336,8 +353,10 @@ func buildDepResults(
 		}
 
 		depType := depTypeFor(m, mockKindByName, lookup)
+		target, logTarget := depTargetsFor(m, depKindFor(m, mockKindByName, lookup), lookup)
+		logNames = append(logNames, models.DepRowName(i, depType, logTarget))
 		out = append(out, models.DepResult{
-			Name: models.DepRowName(i, depType, depTargetFor(m, lookup)),
+			Name: models.DepRowName(i, depType, target),
 			Type: depType,
 			Meta: []models.DepMetaResult{{
 				Normal:   false,
@@ -387,10 +406,12 @@ func buildDepResults(
 	}
 
 	if missingOverflow > 0 {
-		out = append(out, models.DepMissingOverflowRow(missingOverflow))
+		overflow := models.DepMissingOverflowRow(missingOverflow)
+		out = append(out, overflow)
+		logNames = append(logNames, overflow.Name)
 	}
 
-	return depAssertion{Checked: true, Consumed: consumedCount, Rows: out, Missing: missing}
+	return depAssertion{Checked: true, Consumed: consumedCount, Rows: out, LogNames: logNames, Missing: missing}
 }
 
 // depAssertion is the complete per-test dependency verdict buildDepResults
@@ -417,6 +438,11 @@ type depAssertion struct {
 	// Rows carries one presence row per dependency that went missing, plus at
 	// most one models.DepMissingOverflowRow. Nil when nothing went missing.
 	Rows []models.DepResult
+	// LogNames is Rows' names as a log line writes them: the same rows, in
+	// the same order, with each destination host in its shape
+	// (models.HostShape; depTargetsFor). The per-test Debug and
+	// --assert-dependencies Error lines log these, never Rows' names.
+	LogNames []string
 	// Missing names every dependency that went missing, by its mock's name
 	// and kind, in recorded order: Rows caps its rows and names a display
 	// target, not the mock.
@@ -470,6 +496,16 @@ func mockMismatchesFor(consumedKnown bool, expected, actual []models.MockMismatc
 // preferring the entry's own Kind and falling back to the loaded-mock lookup
 // for entries recorded without one.
 func depTypeFor(m models.MockEntry, mockKindByName map[string]models.Kind, lookup map[string]mockDisplayInfo) string {
+	kind := depKindFor(m, mockKindByName, lookup)
+	if kind == "" {
+		return ""
+	}
+	return models.DepTypeForKind(models.Kind(kind))
+}
+
+// depKindFor is a mapping entry's mock Kind: the entry's own, else the
+// loaded-mock registry's, else the display lookup's.
+func depKindFor(m models.MockEntry, mockKindByName map[string]models.Kind, lookup map[string]mockDisplayInfo) string {
 	kind := m.Kind
 	if kind == "" {
 		if k, ok := mockKindByName[m.Name]; ok {
@@ -479,17 +515,42 @@ func depTypeFor(m models.MockEntry, mockKindByName map[string]models.Kind, looku
 	if kind == "" {
 		kind = lookup[m.Name].protocol
 	}
-	if kind == "" {
-		return ""
-	}
-	return models.DepTypeForKind(models.Kind(kind))
+	return kind
 }
 
-// depTargetFor resolves the human-meaningful destination of a mapping entry.
-// Empty is a legitimate answer (r.mockDB may be nil, or the mock carries
-// nothing identifying); DepRowName renders correctly without it.
-func depTargetFor(m models.MockEntry, lookup map[string]mockDisplayInfo) string {
-	return lookup[m.Name].targetOf()
+// depTargetsFor resolves a mapping entry's target as its row's name holds it
+// (report) and as a log line names it (log).
+//
+// A row's name reaches the report file, `keploy report`, the JUnit file (a CI
+// artifact), --format json / NDJSON and the fleet report, and a recorded
+// target (models.MockTargetFromSpec) can hold what the call sent: a URL's
+// userinfo, query or path token when it does not parse, a SQL statement's
+// literals, a Redis AUTH password, a gRPC metadata value. So the name holds
+// the call's shape and its destination, never a value: the shape and the
+// destination the console's OUTGOING CALL DIFFS row gives an unmade call
+// (shapeUnmadeSummary, unmadeDestination), "POST /{} -> payments:8080",
+// "SELECT ? -> db:5432". The log form writes the destination's host in its
+// shape too (models.HostShape), as every log line names a host.
+//
+// kind is the entry's resolved mock Kind (depKindFor), the protocol its call
+// is shaped by when the lookup names none. Both are empty for an entry the
+// lookup lacks (r.mockDB may be nil) or a mock that carries nothing
+// identifying; DepRowName renders correctly without it.
+func depTargetsFor(m models.MockEntry, kind string, lookup map[string]mockDisplayInfo) (report, log string) {
+	info, ok := lookup[m.Name]
+	if !ok || strings.TrimSpace(info.targetOf()) == "" {
+		return "", ""
+	}
+	proto := strings.TrimSpace(info.protocol)
+	if proto == "" {
+		proto = strings.TrimSpace(kind)
+	}
+	summary := shapeUnmadeSummary(proto, info.summaryOf(), m.Name)
+	dest := unmadeDestination(info)
+	if dest == "" {
+		return summary, summary
+	}
+	return joinDepLogSummaryAndHost(summary, dest), joinDepLogSummaryAndHost(summary, models.HostShape(dest))
 }
 
 // isUnassertedMockEntry reports whether a mapping entry refers to a mock of a
@@ -1086,6 +1147,14 @@ func (r *Replayer) warnUnexercisedDependencies(testSetID string, tests map[strin
 		missedClosest := map[string]map[string]bool{}
 		for _, f := range r.mockMismatchFailures.GetFailures() {
 			if f.TestSetID == testSetID && f.FailureReason == models.ErrMockNotFound && f.MismatchReport != nil && f.MismatchReport.CountsAgainstTest() && f.MismatchReport.ClosestMock != "" {
+				if missedClosest[f.TestID] == nil {
+					missedClosest[f.TestID] = map[string]bool{}
+				}
+				missedClosest[f.TestID][f.MismatchReport.ClosestMock] = true
+			}
+		}
+		for _, f := range r.mockMismatchFailures.GetUnmadeOutgoingCalls() {
+			if f.TestSetID == testSetID && f.MismatchReport != nil && f.MismatchReport.ClosestMock != "" {
 				if missedClosest[f.TestID] == nil {
 					missedClosest[f.TestID] = map[string]bool{}
 				}

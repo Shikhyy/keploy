@@ -44,6 +44,7 @@ var Emoji = "\U0001F430" + " Keploy:"
 var (
 	primarySinkMu sync.Mutex
 	primarySink   *os.File
+	primaryPrefix string
 )
 
 // setPrimarySink records the console destination for subsequent logger
@@ -53,6 +54,21 @@ func setPrimarySink(f *os.File) {
 	primarySinkMu.Lock()
 	defer primarySinkMu.Unlock()
 	primarySink = f
+}
+
+func activePrefix() string {
+	primarySinkMu.Lock()
+	defer primarySinkMu.Unlock()
+	if primaryPrefix == "" {
+		return Emoji + " "
+	}
+	return primaryPrefix
+}
+
+func setPrimaryPrefix(prefix string) {
+	primarySinkMu.Lock()
+	defer primarySinkMu.Unlock()
+	primaryPrefix = prefix
 }
 
 // PrimarySink reports the console destination the logger currently writes to.
@@ -72,8 +88,8 @@ func PrimarySink() *os.File {
 	return primarySink
 }
 
-// TestOnlyResetSink restores the package-level console sink and the shared
-// LogCfg to their process-start values.
+// TestOnlyResetSink restores the package-level console sink, mode prefix, and
+// the shared LogCfg to their process-start values.
 //
 // RedirectToStderr and ChangeColorEncoding mutate package state that outlives
 // a single test, so a test that drives the real CLI flag validation leaves the
@@ -99,6 +115,7 @@ func TestOnlyResetSink() {
 	primarySinkMu.Lock()
 	defer primarySinkMu.Unlock()
 	primarySink = nil
+	primaryPrefix = ""
 	LogCfg = defaultLogCfg()
 }
 
@@ -214,6 +231,17 @@ func (logFileWriter) Sync() error {
 }
 
 var LogCfg zap.Config
+
+// IsQuietMode reports whether the global log level has been raised above
+// Info (e.g. to Warn or Error by the enterprise CLI's cloud replay).
+// Safe to call before New(): an uninitialised LogCfg, whose zero AtomicLevel
+// would panic on Level(), returns false.
+func IsQuietMode() bool {
+	if LogCfg.Level == (zap.AtomicLevel{}) {
+		return false
+	}
+	return LogCfg.Level.Level() > zap.InfoLevel
+}
 
 // Redactor rewrites log entries/fields in place to strip secrets before the
 // underlying zap core writes them out. Implementations live outside this
@@ -449,7 +477,7 @@ func defaultLogCfg() zap.Config {
 // (ChangeLogLevel, AddMode, RedirectToStderr, a debug file sink) keeps ESC off
 // the terminal, as it keeps the sink RedirectToStderr chose.
 func consoleCore(cfg zap.Config, ws zapcore.WriteSyncer, level zapcore.LevelEnabler) zapcore.Core {
-	return consoleCoreWithPrefix(cfg, ws, level, Emoji+" ")
+	return consoleCoreWithPrefix(cfg, ws, level, activePrefix())
 }
 
 func consoleCoreWithPrefix(cfg zap.Config, ws zapcore.WriteSyncer, level zapcore.LevelEnabler, prefix string) zapcore.Core {
@@ -522,6 +550,7 @@ func newLogger(withFile bool) (*zap.Logger, *os.File, error) {
 	logFileSink.Store(logFile)
 
 	LogCfg = defaultLogCfg()
+	setPrimaryPrefix("")
 
 	// Build the core with our custom encoder
 	core := consoleCore(LogCfg, primarySyncer(), LogCfg.Level)
@@ -550,7 +579,7 @@ func newLogger(withFile bool) (*zap.Logger, *os.File, error) {
 // the tee was already gone by the time the first BeforeSimulate
 // rotation ran.
 func reattachDebugFileSink(logger *zap.Logger) *zap.Logger {
-	return reattachDebugFileSinkWithPrefix(logger, Emoji+" ")
+	return reattachDebugFileSinkWithPrefix(logger, activePrefix())
 }
 
 func reattachDebugFileSinkWithPrefix(logger *zap.Logger, prefix string) *zap.Logger {
@@ -633,6 +662,7 @@ func AddMode(mode string) (*zap.Logger, error) {
 	ensureLogCfg()
 	cfg := LogCfg
 	prefix := fmt.Sprintf("\U0001F430 Keploy(%s): ", mode)
+	setPrimaryPrefix(prefix)
 
 	core := consoleCoreWithPrefix(cfg, primarySyncer(), cfg.Level, prefix)
 

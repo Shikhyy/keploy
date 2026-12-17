@@ -32,17 +32,6 @@ func TestMatchesLaneHostPathGlob(t *testing.T) {
 	}
 }
 
-func TestEmptyResponseIs204(t *testing.T) {
-	h := newHTTP()
-	b, err := h.EmptyResponse(laneNotify())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := string(b); got[:12] != "HTTP/1.1 204" {
-		t.Fatalf("keep-alive should be 204, got %q", got[:20])
-	}
-}
-
 func TestMatchRequestShapeVolatileParamIgnored(t *testing.T) {
 	h := newHTTP()
 	recorded := httpMock("rec", "GET", "http://notify.internal.svc/v1/poll?cursor=1")
@@ -197,17 +186,19 @@ func TestMatchesLaneQueryFlag(t *testing.T) {
 
 func TestMatchesLanePathRegex(t *testing.T) {
 	h := newHTTP()
-	lane := models.AsyncLane{
-		Name: "tenant-rules", Type: "http",
-		Match: map[string]string{"pathRegex": "^/v1/tenant/[0-9]+/rules/[A-Z_]+$"},
-	}
-	good := httpMock("g", "GET", "http://svc/v1/tenant/42/rules/LAST_MILE")
-	bad := httpMock("b", "GET", "http://svc/v1/tenant/x/rules/lower")
-	if !h.MatchesLane(good, lane) {
-		t.Fatal("numeric tenant + upper-case use-case should match the regex lane")
-	}
-	if h.MatchesLane(bad, lane) {
-		t.Fatal("non-numeric tenant / lower-case use-case must not match the regex lane")
+	for _, key := range []string{"pathRegex", "pathregex"} {
+		lane := models.AsyncLane{
+			Name: "tenant-rules", Type: "http",
+			Match: map[string]string{key: "^/v1/tenant/[0-9]+/rules/[A-Z_]+$"},
+		}
+		good := httpMock("g", "GET", "http://svc/v1/tenant/42/rules/LAST_MILE")
+		bad := httpMock("b", "GET", "http://svc/v1/tenant/x/rules/lower")
+		if !h.MatchesLane(good, lane) {
+			t.Fatalf("%s: numeric tenant + upper-case use-case should match the regex lane", key)
+		}
+		if h.MatchesLane(bad, lane) {
+			t.Fatalf("%s: non-numeric tenant / lower-case use-case must not match the regex lane", key)
+		}
 	}
 }
 

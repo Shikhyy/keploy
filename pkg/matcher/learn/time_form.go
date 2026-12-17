@@ -22,8 +22,11 @@ import (
 //   - a value learning read as the application's clock: a Clock it
 //     learned; a read it refused as one it cannot check (cannot-check: an
 //     offset the replay does not compare, or a read the call's own answer
-//     holds); or a moment sent at two places, each its own call's read of
-//     the clock (two-sources).
+//     holds); a read whose offset or span learning proved in both runs but
+//     refused as no-clock-read (strict clock-offset bounds, a fine or wide
+//     window, or a server-test read since its test began) with no earlier
+//     place holding it; or a moment sent at two places, each its own call's
+//     read of the clock (two-sources).
 //
 // Two of those are ids, not times, and keep the check learning gave them
 // (refused, bound, or a read of the clock checked by its range), as under
@@ -169,7 +172,10 @@ func (dc *decider) timeDefault(path string, at variables.Address, n int, c chang
 		off.Word = c.word
 	}
 	rule := "a time, checked by its form alone (" + off.Forms() + ", keploy.yml's times setting at its default); the clock checks would refuse it " + string(d.Refusal.Kind) + ": " + d.Refusal.Why
-	nd := dc.learned(path, at, n, c.r, c.l, OutcomeClock, rule, nil)
+	if len(c.clientAside) > 0 && !strings.Contains(rule, "keploy.yml's rule "+c.clientRule) {
+		rule += "; set aside " + strings.Join(c.clientAside, ", ") + " under keploy.yml's rule " + c.clientRule
+	}
+	nd := dc.learned(path, at, n, c.r, c.l, OutcomeClock, rule, c.clientAside)
 	off.Why = nd.Line
 	nd.Clock = &off
 	return nd
@@ -220,6 +226,9 @@ func boundTime(path string, rec, live Leaf, from Place, declared bool) string {
 	case declared:
 		return "a field a clock rule in keploy.yml declares"
 	case from.Clock:
+		if from.Client {
+			return "bound to " + placeAt(from) + ", where keploy saw a read of the test's patched clock"
+		}
 		return "bound to " + placeAt(from) + ", where keploy learned a read of the application's clock"
 	case from.Offset != nil:
 		return "bound to " + placeAt(from) + ", where keploy learned a read of the application's clock plus an offset"
@@ -269,6 +278,53 @@ func BoundTimeLearned(ln Learned, declared bool, w *Window, timeForm bool) Learn
 // so the two agree.
 func HoldsByForm(o models.ClockOffset, live Leaf, timeForm bool) bool {
 	return timeForm && o.Form != "" && o.Word.IsZero() && o.WrittenAs(TimeForm(live))
+}
+
+// TimeBindByForm reports whether a variable bound whole at place under the T2
+// time default (timeForm) is a proven time variable whose binding may coincide
+// with another proven time variable on one live value in replay
+// (models.VariableBinding.TimeByForm, variables.TwoValues).
+//
+// It returns true only when:
+//   - timeForm is on (default T2 mode, never mock.times: strict);
+//   - the variable is not minted;
+//   - place is not a key (url.path or _id: boundKeyPlace), unless a keploy.yml
+//     clock rule explicitly declares it (clockDeclared);
+//   - the bind is proven to be a time by a non-empty whole-leaf learned or
+//     declared clock check (clockOff with Word.IsZero() and Claim == ""),
+//     explicit clock rule declaration (clockDeclared), learn-recorded clock
+//     reads on the variable (len(clock) > 0), or a decoder-typed instant in
+//     both recorded and live calls (rec.Type == Instant && live.Type == Instant);
+//   - neither rec nor live is a time-ordered UUID (uuidLeaf);
+//   - and both rec and live read as instants whose live TimeForm matches
+//     rec's TimeForm (or one of clockOff's learned forms via WrittenAs for
+//     dual-form Form/FormF recordings).
+//
+// A plain string or number with no clock proof is never treated as a time by
+// its name or shape alone.
+func TimeBindByForm(place string, rec, live Leaf, clockOff *models.ClockOffset, clockDeclared bool, clock []models.ClockRead, minted, timeForm bool) bool {
+	if !timeForm || minted {
+		return false
+	}
+	if boundKeyPlace(place) && !clockDeclared {
+		return false
+	}
+	hasClock := clockOff != nil && !clockOff.Empty() && clockOff.Word.IsZero() && clockOff.Claim == ""
+	proven := hasClock || clockDeclared || len(clock) > 0 || (rec.Type == Instant && live.Type == Instant)
+	if !proven {
+		return false
+	}
+	if uuidLeaf(rec) || uuidLeaf(live) {
+		return false
+	}
+	recForm, liveForm := TimeForm(rec), TimeForm(live)
+	if recForm == "" || liveForm == "" {
+		return false
+	}
+	if liveForm == recForm {
+		return true
+	}
+	return hasClock && clockOff.Form != "" && clockOff.WrittenAs(liveForm)
 }
 
 // AnsweredWhole reports whether mock, an earlier call of the test (one of

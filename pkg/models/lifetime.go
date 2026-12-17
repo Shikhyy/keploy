@@ -176,10 +176,22 @@ func (m *Mock) DeriveLifetime() {
 	// StoreMocks → syncMock). The bool also guards
 	// legacyKindFallbackFires from double-counting when a mock passes
 	// through multiple ingest paths.
+	// Cache read-through validation before the LifetimeDerived short-circuit:
+	// mocks gob-streamed from CLI to agent arrive with LifetimeDerived=true
+	// while the unexported readThroughState starts at readThroughUnknown.
+	if m.TestModeInfo.readThroughState == readThroughUnknown {
+		m.cacheReadThroughState()
+	}
 	if m.TestModeInfo.LifetimeDerived {
+		if m.TestModeInfo.messageDeliveryState == deliveryUnknown {
+			m.cacheMessageDeliveryState()
+		}
 		return
 	}
 	m.derive(true)
+	if m.TestModeInfo.messageDeliveryState == deliveryUnknown {
+		m.cacheMessageDeliveryState()
+	}
 }
 
 // RecordedAsState reports whether m is session or connection state by what
@@ -623,6 +635,31 @@ func IsMySQLStatementLifecycleCommandType(cmdType string) bool {
 // always had. The key is additive: Spec.Metadata["type"] keeps the value
 // older replayers read.
 const MetadataLifetimeKey = "lifetime"
+
+// MetadataCuratedReadOnlyKey is the lasting Spec.Metadata marker written by
+// two-pass auto-replay curation when a read-only mock is re-classed for
+// session-wide sharing (CuratedBackgroundRule). Preserved verbatim on disk by
+// YAML/JSON mock writers so DiskMocks WindowKeyExtractors can identify
+// evictable read-only curated data mocks while keeping handshakes, auth, and
+// non-curated session mocks unconditionally pinned resident.
+const MetadataCuratedReadOnlyKey = "keploy_curated_readonly"
+
+// IsCuratedReadOnlyMock reports whether m carries the lasting read-only
+// curated-background marker written at curation time (exact value "true").
+func IsCuratedReadOnlyMock(m *Mock) bool {
+	if m == nil || len(m.Spec.Metadata) == 0 {
+		return false
+	}
+	return m.Spec.Metadata[MetadataCuratedReadOnlyKey] == "true"
+}
+
+// CanServeCuratedAsSession reports whether a curated-background mock is safe
+// to promote to session-wide sharing or reuse across test windows: it must
+// carry the read-only curation marker (IsCuratedReadOnlyMock) and must not be
+// a broker message delivery (IsMessageDelivery). Fails closed otherwise.
+func CanServeCuratedAsSession(m *Mock) bool {
+	return IsCuratedReadOnlyMock(m) && !IsMessageDelivery(m)
+}
 
 // The values of MetadataLifetimeKey.
 const (

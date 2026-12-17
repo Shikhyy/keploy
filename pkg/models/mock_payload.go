@@ -47,6 +47,25 @@ type PayloadSource interface {
 // change its payload only (MutatePayload).
 type PayloadMutator func(ctx context.Context, m *Mock) error
 
+// BatchPayloadSource is an optional PayloadSource capability that reads a
+// batch of on-disk mock payloads with a single file open, stat, and SameFile
+// check instead of opening and closing the file once per mock.
+type BatchPayloadSource interface {
+	LoadPayloadBatch(ctx context.Context, ats []PayloadAt) ([]*Mock, error)
+}
+
+// BatchPayloadMutator changes a batch of mocks' payloads before they are sent
+// to the agent (for example, batching KMS decryption across a 500-mock batch).
+// Like PayloadMutator, it may change each mock's payload only.
+type BatchPayloadMutator func(ctx context.Context, mocks []*Mock) error
+
+// BatchPayloadMutatorSource is an optional PayloadSource capability for
+// registering a BatchPayloadMutator.
+type BatchPayloadMutatorSource interface {
+	SetBatchPayloadMutator(mutate BatchPayloadMutator)
+	BatchPayloadMutator() BatchPayloadMutator
+}
+
 // PayloadAt is where a mock's document is in its file: the Length bytes from
 // Offset, which decode to the mock named Name.
 type PayloadAt struct {
@@ -67,21 +86,45 @@ var ErrPayloadFileReplaced = errors.New("the mock file was rewritten after its m
 // before it is sent any mock.
 var ErrPayloadMutatorChangedMock = errors.New("a mock payload hook changed what decides the mock's pool")
 
-// MockPayloadRefusal is the error of a PayloadMutator that failed on a mock:
-// the replay's hooks refused to hand the mock to the agent (Keploy Enterprise
-// refuses a sealed value its key service did not open). Err is the hook's
-// reason. The replay fails the mock's test set, unrun, with it, and goes on
-// to the next set.
+// MockPayloadRefusal is the error of a PayloadMutator, StoreMocksPrelude, or
+// agent admission hook that refused to hand a mock to the agent (Keploy
+// Enterprise refuses a sealed value its key service did not open, or a keyed
+// mock whose key is unavailable). Code is an optional machine-readable refusal
+// code (such as the agent's 422 code). Err is the hook's reason. The replay
+// fails the mock's test set, unrun, with it, and goes on to the next set.
 type MockPayloadRefusal struct {
 	Mock string
+	Code string
 	Err  error
 }
 
 func (e *MockPayloadRefusal) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("keploy's agent refused mock %q (%s): %v", e.Mock, e.Code, e.Err)
+	}
 	return fmt.Sprintf("the mock payload hook failed on mock %q: %v", e.Mock, e.Err)
 }
 
 func (e *MockPayloadRefusal) Unwrap() error { return e.Err }
+
+// TestCaseRefusal is the error of a TestCaseMutator's BeforeTestCaseRun that
+// refuses to run a test case (for example, a declarative transform whose
+// precondition failed at runtime). The replay fails the test case unsent with
+// Err instead of sending an untransformed request, and goes on to the next
+// test case.
+//
+// Refusal errors are logged and written verbatim to TemplateFailure.Why, so
+// callers must never format recorded or live secret values into Err.
+type TestCaseRefusal struct {
+	TestCase string
+	Err      error
+}
+
+func (e *TestCaseRefusal) Error() string {
+	return fmt.Sprintf("the BeforeTestCaseRun hook refused test case %q: %v", e.TestCase, e.Err)
+}
+
+func (e *TestCaseRefusal) Unwrap() error { return e.Err }
 
 // payloadOnDisk is where a mock's payload was left, and what the replay asks
 // of the payload, answered before it was.
@@ -97,6 +140,9 @@ type payloadOnDisk struct {
 	longSummary, longTarget bool
 	// fingerprint is RequestFingerprint's.
 	fingerprint string
+	// stableRead is StableReadOf's, nil when the mock is no read its kind
+	// declares (RegisterStableRead).
+	stableRead *StableRead
 	// matched has the bit of each registry in onDiskPredicates that matched
 	// the mock.
 	matched uint8
@@ -106,6 +152,10 @@ type payloadOnDisk struct {
 	mysqlSessionReusable    bool
 	// authored is IsAuthored's: whether the mock's Spec.Authored was set.
 	authored bool
+	// messageDelivery is isBuiltInMessageDelivery's: whether the mock carries
+	// a built-in broker message delivery (SQS ReceiveMessage with Messages,
+	// Kafka Fetch with records), answered before the payload was dropped.
+	messageDelivery bool
 	// replaces is Replaces': the recording a derived mock replaces in its
 	// own test.
 	replaces string
@@ -120,7 +170,7 @@ type payloadOnDisk struct {
 
 // onDiskPredicates is every registry whose predicates read a mock's payload;
 // a mock whose payload is on disk keeps each one's answer by its index.
-var onDiskPredicates = [...]*mockPredicates{&carryOverHooks, &stagedHooks, &releaseHooks, &answerPlacedHooks, &idleHooks, &sessionReusableHooks}
+var onDiskPredicates = [...]*mockPredicates{&carryOverHooks, &stagedHooks, &releaseHooks, &answerPlacedHooks, &idleHooks, &sessionReusableHooks, &messageDeliveryHooks}
 
 // predicateBit is r's bit in payloadOnDisk.matched.
 func predicateBit(r *mockPredicates) uint8 {
@@ -145,9 +195,16 @@ func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
 		mysqlSessionReusable:    mysqlIsSessionReusableCommand(m),
 	}
 	d.fingerprint = requestFingerprint(m)
+	// What the mock reads, for ServeStableReadsAsSession: worked out
+	// whatever the proven switch says now, as an index kept across runs
+	// (the mock file's index cache) may serve a run without it.
+	if r, ok := stableReadOf(m); ok {
+		d.stableRead = &r
+	}
 	d.summary, d.longSummary = keptDisplay(MockSummaryFromSpec(m))
 	d.target, d.longTarget = keptDisplay(MockTargetFromSpec(m))
 	d.authored = m.Spec.Authored != nil
+	d.messageDelivery, _ = isBuiltInMessageDelivery(m)
 	d.replaces = m.Spec.Authored.replaces()
 	d.httpPassThrough = extractHTTPPassThrough(m)
 	if f := m.Spec.Fault; f != nil {
@@ -278,7 +335,7 @@ func (m *Mock) IndexEntryFrom(src PayloadSource) *Mock {
 	}
 	c := *m
 	c.pooled = false
-	c.responseHydrator = nil
+	c.spilled = nil
 	d := *m.onDisk
 	d.src = src
 	c.onDisk = &d
@@ -329,6 +386,9 @@ func (m *Mock) IndexEntryBytes() int64 {
 	d := m.onDisk
 	// d.at.Name is m.Name's string, not a copy.
 	n += str(d.summary) + str(d.target) + str(d.fingerprint)
+	if sr := d.stableRead; sr != nil {
+		n += int(unsafe.Sizeof(*sr)) + str(sr.Read) + str(sr.Answer)
+	}
 	if f := d.fault; f != nil {
 		n += int(unsafe.Sizeof(*f)) + str(f.Observed)
 	}
@@ -352,6 +412,15 @@ func (m *Mock) IndexEntryBytes() int64 {
 // it back.
 func (m *Mock) PayloadOnDisk() bool { return m != nil && m.onDisk != nil }
 
+// PayloadDiskBytes returns the on-disk document length in bytes when m's
+// payload was left on disk, or 0 if m is already in memory.
+func (m *Mock) PayloadDiskBytes() int {
+	if !m.PayloadOnDisk() {
+		return 0
+	}
+	return m.onDisk.at.Length
+}
+
 // WithPayload is the mock to send: m itself when its payload is in memory,
 // else a copy of m with its payload read back from its file and changed by the
 // source's mutator. The copy is to be sent and dropped: m keeps its payload on
@@ -373,6 +442,119 @@ func (m *Mock) WithPayload(ctx context.Context) (*Mock, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// WithPayloads resolves a batch of mocks for sending, preserving order without
+// mutating caller slices. Mocks whose payloads were left on disk are grouped by
+// their PayloadSource: sources implementing BatchPayloadSource read all mocks
+// for that source in a single LoadPayloadBatch call, and sources with a
+// BatchPayloadMutator mutate them in a single call (falling back to single-mock
+// LoadPayload / PayloadMutator otherwise). Returns the resolved mocks and how
+// many were read back from disk.
+func WithPayloads(ctx context.Context, mocks []*Mock) ([]*Mock, int64, error) {
+	out := make([]*Mock, len(mocks))
+	if len(mocks) == 0 {
+		return out, 0, nil
+	}
+
+	type srcGroup struct {
+		src     PayloadSource
+		indices []int
+		ats     []PayloadAt
+	}
+	var groups []srcGroup
+	var readBack int64
+
+	for i, m := range mocks {
+		if !m.PayloadOnDisk() {
+			out[i] = m
+			continue
+		}
+		readBack++
+		d := m.onDisk
+		gi := -1
+		for k := range groups {
+			if groups[k].src == d.src {
+				gi = k
+				break
+			}
+		}
+		if gi < 0 {
+			groups = append(groups, srcGroup{src: d.src})
+			gi = len(groups) - 1
+		}
+		groups[gi].indices = append(groups[gi].indices, i)
+		groups[gi].ats = append(groups[gi].ats, d.at)
+	}
+
+	for _, g := range groups {
+		var loaded []*Mock
+		if batcher, ok := g.src.(BatchPayloadSource); ok {
+			var err error
+			loaded, err = batcher.LoadPayloadBatch(ctx, g.ats)
+			if err != nil {
+				return nil, readBack, err
+			}
+			if len(loaded) != len(g.ats) {
+				return nil, readBack, fmt.Errorf("batch payload load returned %d mocks, want %d", len(loaded), len(g.ats))
+			}
+		} else {
+			loaded = make([]*Mock, len(g.ats))
+			for j, at := range g.ats {
+				read, err := g.src.LoadPayload(ctx, at)
+				if err != nil {
+					return nil, readBack, err
+				}
+				loaded[j] = read
+			}
+		}
+
+		groupCopies := make([]*Mock, len(g.indices))
+		for j, idx := range g.indices {
+			c := mocks[idx].ShallowCopy()
+			c.onDisk = nil
+			c.Spec = loaded[j].Spec
+			c.Noise = loaded[j].Noise
+			groupCopies[j] = c
+			out[idx] = c
+		}
+
+		if bmSrc, ok := g.src.(BatchPayloadMutatorSource); ok {
+			if bm := bmSrc.BatchPayloadMutator(); bm != nil {
+				before := make([]poolKey, len(groupCopies))
+				for j, c := range groupCopies {
+					before[j] = poolKeyOf(c)
+				}
+				if err := bm(ctx, groupCopies); err != nil {
+					var refusal *MockPayloadRefusal
+					if errors.As(err, &refusal) {
+						return nil, readBack, err
+					}
+					name := ""
+					if len(before) > 0 {
+						name = before[0].name
+					}
+					return nil, readBack, &MockPayloadRefusal{Mock: name, Err: err}
+				}
+				for j, c := range groupCopies {
+					if after := poolKeyOf(c); after != before[j] {
+						return nil, readBack, fmt.Errorf("%w: mock %q, before %+v, after %+v", ErrPayloadMutatorChangedMock, before[j].name, before[j], after)
+					}
+				}
+				continue
+			}
+		}
+
+		if mut := g.src.PayloadMutator(); mut != nil {
+			for _, c := range groupCopies {
+				if err := MutatePayload(ctx, c, mut); err != nil {
+					return nil, readBack, err
+				}
+			}
+		}
+	}
+
+	return out, readBack, nil
 }
 
 // MutatePayload has mutate change m's payload, and fails when mutate fails

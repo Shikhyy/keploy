@@ -32,8 +32,9 @@ func (a *Agent) MockOutgoing(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The test set keploy test starts the session for, beside the options
-	// (models.OutgoingReq.TestSet).
+	// (models.OutgoingReq.TestSet), plus any auto-replay admission env rewrites.
 	ctx := models.WithTestSetSession(r.Context(), OutgoingReq.TestSet)
+	ctx = models.WithEnvRewrites(ctx, OutgoingReq.EnvRewrites)
 	if err := a.svc.MockOutgoing(ctx, OutgoingReq.OutgoingOptions); err != nil {
 		utils.LogError(a.logger, err, "failed to mock outgoing")
 		respondAgent(w, r, http.StatusInternalServerError, err)
@@ -164,6 +165,23 @@ func (a *Agent) BeginTestErrorCapture(w http.ResponseWriter, r *http.Request) {
 	render.JSON(w, r, map[string]string{"status": "ok"})
 }
 
+// CloseActiveTestWindow closes the currently active per-test mock window on the
+// proxy in non-exact mode once a test's simulated request returns, and settles
+// in-flight calls before the next test opens.
+func (a *Agent) CloseActiveTestWindow(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if c, ok := a.svc.(interface {
+		CloseActiveTestWindow(context.Context, string) error
+	}); ok {
+		if err := c.CloseActiveTestWindow(r.Context(), r.URL.Query().Get("test")); err != nil {
+			respondAgent(w, r, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	render.Status(r, http.StatusOK)
+	render.JSON(w, r, map[string]string{"status": "ok"})
+}
+
 // storeMocksBody is a /storemocks body with its Content-Encoding undone: the
 // body itself when there is none, a streaming zstd reader for "zstd". Any other
 // encoding is an error, since reading it as gob would only fail later and less
@@ -231,6 +249,10 @@ func (a *Agent) StoreMocks(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := streamer.StoreMocksStream(r.Context(), header, dec); err != nil {
+		if refused, ok := mockRefusedPayload(err); ok {
+			writeBatchedJSON(w, r, http.StatusUnprocessableEntity, refused)
+			return
+		}
 		writeErr(http.StatusInternalServerError, err)
 		return
 	}
@@ -270,6 +292,32 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 	if provenswitch.On() && !updateParamsReq.FilterParams.BeginsTestVariables() && len(updateParamsReq.FilterParams.Variables) > 0 {
 		respondAgent(w, r, http.StatusUnprocessableEntity, errors.New("a filter that stages a test set or serves the pool between test cases begins no test, and gives no values to bind"))
 		return
+	}
+	if !updateParamsReq.FilterParams.BeginsTestVariables() && updateParamsReq.FilterParams.HasAbsentAgentHeaders() {
+		respondAgent(w, r, http.StatusUnprocessableEntity, errors.New("a filter that stages a test set or serves the pool between test cases begins no test, and cannot install absent agent headers"))
+		return
+	}
+	if updateParamsReq.FilterParams.TolerateAbsentHeaderKeys &&
+		updateParamsReq.FilterParams.Exact == nil &&
+		updateParamsReq.FilterParams.AfterTime.IsZero() &&
+		len(updateParamsReq.FilterParams.MockMapping) == 0 {
+		respondAgent(w, r, http.StatusUnprocessableEntity, errors.New("tolerateAbsentHeaderKeys requires an opening test filter with a test window or mapping"))
+		return
+	}
+	if err := updateParamsReq.FilterParams.ValidateAbsentAgentHeaderShape(); err != nil {
+		respondAgent(w, r, http.StatusUnprocessableEntity, err)
+		return
+	}
+	if dropped := updateParamsReq.FilterParams.DropProtectedAbsentAgentHeaders(); len(dropped) > 0 && a.logger != nil {
+		if fresh := a.filterFreshDroppedHeaderWarnings(dropped); len(fresh) > 0 {
+			testName := updateParamsReq.FilterParams.OpenTestID
+			if testName == "" && updateParamsReq.FilterParams.Exact != nil {
+				testName = updateParamsReq.FilterParams.Exact.Test
+			}
+			a.logger.Warn("dropped disallowed header names from absent-header excusal rules",
+				zap.String("test", testName),
+				zap.Strings("dropped_headers", fresh))
+		}
 	}
 	// Under the proven switch a test case's mock filter a client sends
 	// starts a test: keploy test sends one per test case, before the test
@@ -352,6 +400,9 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 	if s, ok := a.svc.(mockWindowSayer); ok {
 		w.Header().Set(models.MockWindowHeader, s.MockWindowOf(updateParamsReq.FilterParams).String())
 	}
+	w.Header().Set(models.AbsentPropagatedHeadersAckHeader, models.AbsentPropagatedHeadersAckApplied)
+	w.Header().Set(models.AbsentHeaderNamesAckHeader, models.AbsentHeaderNamesAckV1)
+	w.Header().Set(models.TolerateAbsentHeaderKeysAckHeader, models.TolerateAbsentHeaderKeysAckV1)
 	respondAgent(w, r, http.StatusOK, nil)
 }
 
@@ -436,4 +487,41 @@ func (a *Agent) HandleTestVariables(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) HandleIDs(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(ids.Default.Pairs())
+}
+
+type excusedAbsentHeaderNamesReader interface {
+	DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbsentHeader
+}
+
+// HandleExcusedAbsentHeaders answers GET /agent/excusedabsentheaders?test=<id>:
+// drains the absent-header-name excusals (from the per-test list or the
+// requestheader bucket) recorded for the given open test ID.
+func (a *Agent) HandleExcusedAbsentHeaders(w http.ResponseWriter, r *http.Request) {
+	var headers []models.ExcusedAbsentHeader
+	if reader, ok := a.svc.(excusedAbsentHeaderNamesReader); ok {
+		headers = reader.DrainExcusedAbsentHeaderNames(r.URL.Query().Get("test"))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(models.ExcusedAbsentHeadersResp{Headers: headers})
+}
+
+// filterFreshDroppedHeaderWarnings returns the subset of dropped header names
+// that have not yet been warned for this Agent instance, recording them so
+// repeated test openings in the same run warn once per name instead of once
+// per test.
+func (a *Agent) filterFreshDroppedHeaderWarnings(dropped []string) []string {
+	a.warnedDroppedMu.Lock()
+	defer a.warnedDroppedMu.Unlock()
+	if a.warnedDroppedHeaders == nil {
+		a.warnedDroppedHeaders = make(map[string]struct{}, len(dropped))
+	}
+	var fresh []string
+	for _, name := range dropped {
+		if _, seen := a.warnedDroppedHeaders[name]; seen {
+			continue
+		}
+		a.warnedDroppedHeaders[name] = struct{}{}
+		fresh = append(fresh, name)
+	}
+	return fresh
 }

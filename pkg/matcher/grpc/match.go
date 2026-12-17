@@ -8,8 +8,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/k0kubun/pp/v3"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -22,9 +24,33 @@ type MatchOption func(*matchOptions)
 
 type matchOptions struct {
 	noPassLine bool
+	// unordered names, by field-number path, the repeated fields whose
+	// elements compare in any order even when order is kept (WithUnorderedFields).
+	unordered map[string]bool
+	// packed names, by field-number path, the repeated scalar fields, each
+	// by its shape, compared as their elements, however packed
+	// (WithPackedFieldSet).
+	packed map[string]models.GrpcFieldShape
+	// decode shows a recorded body with field names, for grading a body
+	// difference as a JSON one (WithAssessmentDecoder); nil: none.
+	decode func(expected, actual string) (expJSON, actJSON string, ok bool)
+	// warnOnce says whether a warning keyed so is new (WithWarnOnce); nil:
+	// once per process.
+	warnOnce func(key string) bool
 	// console is where the comparison's lines go (WithConsole); nil, the
 	// default, prints nothing.
 	console io.Writer
+	// autoHeaderNoise forgives value drift on per-call volatile metadata
+	// (WithAutoHeaderNoise).
+	autoHeaderNoise bool
+	// envRewrites carries auto-replay admission-rewritten env var pairs
+	// (WithEnvRewrites); nil outside auto-replay.
+	envRewrites []models.EnvRewrite
+	// noiseGuards are fields noise written by field name holds to value
+	// patterns (WithNoiseGuards); namesPlaced says the replay read those
+	// names with a schema.
+	noiseGuards map[string]models.NoiseGuard
+	namesPlaced bool
 }
 
 // out is o's console, io.Discard for none.
@@ -35,12 +61,115 @@ func (o matchOptions) out() io.Writer {
 	return o.console
 }
 
+// messageCountUnit ends the values of a stream's message-count row, the one
+// GrpcLength row that counts messages (the others are a message's length):
+// IsMessageCountRow tells it apart.
+const messageCountUnit = " message(s)"
+
+// IsMessageCountRow reports whether b is a stream's message-count row: a
+// difference in it is answered by no body noise.
+func IsMessageCountRow(b models.BodyResult) bool {
+	return b.Type == models.GrpcLength && strings.HasSuffix(b.Expected, messageCountUnit)
+}
+
 // WithConsole makes w the console the comparison writes its lines to: the
 // "Testrun passed" and "Testrun failed" lines and a failure's diff, which
 // names the expected and actual messages whole. With none, or a nil w, it
 // prints nothing, as the HTTP matcher's WithConsole.
 func WithConsole(w io.Writer) MatchOption {
 	return func(o *matchOptions) { o.console = w }
+}
+
+// WithUnorderedFields names, by field-number path ("5", "2.4"), repeated
+// fields whose elements compare in any order even when order is kept: a map's
+// entries, which protobuf gives no order (Go marshals them in random order).
+// A schema knows which fields are maps; protoscope text does not.
+func WithUnorderedFields(paths []string) MatchOption {
+	return func(o *matchOptions) {
+		if len(paths) == 0 {
+			return
+		}
+		o.unordered = make(map[string]bool, len(paths))
+		for _, p := range paths {
+			o.unordered[p] = true
+		}
+	}
+}
+
+// WithUnorderedFieldSet is WithUnorderedFields for a set built once (a caller
+// comparing many bodies of one schema). The set is read, never written.
+func WithUnorderedFieldSet(set map[string]bool) MatchOption {
+	return func(o *matchOptions) {
+		if len(set) > 0 {
+			o.unordered = set
+		}
+	}
+}
+
+// WithPackedFieldSet names, by field-number path, the repeated scalar fields
+// (a schema knows them; protoscope text does not), each by its shape: such a
+// list -- packed in one or more records, or written one element per line --
+// compares as its elements, as a JSON array of scalars does, however it was
+// packed or split into records, each element's own bytes compared: in order
+// when order is kept (both encodings are the same list to a parser), in any
+// order when it is ignored. The set is read, never
+// written.
+func WithPackedFieldSet(set map[string]models.GrpcFieldShape) MatchOption {
+	return func(o *matchOptions) {
+		if len(set) > 0 {
+			o.packed = set
+		}
+	}
+}
+
+// WithAssessmentDecoder gives the comparison a way to read both bodies with
+// field names, so a body difference is graded as the JSON comparison grades
+// one (a value change is not a broken schema). It never decides the verdict,
+// which stays the field-number comparison's.
+func WithAssessmentDecoder(decode func(expected, actual string) (expJSON, actJSON string, ok bool)) MatchOption {
+	return func(o *matchOptions) { o.decode = decode }
+}
+
+// WithWarnOnce lets the caller scope a warning the comparison says once (an
+// invalid noise pattern): first(key) reports whether key is new. A replay
+// passes its own, so each run says it once; without one it is said once per
+// process.
+func WithWarnOnce(first func(key string) bool) MatchOption {
+	return func(o *matchOptions) { o.warnOnce = first }
+}
+
+// WithAutoHeaderNoise forgives a VALUE difference on response metadata the
+// server mints fresh on every call (the date, request and correlation ids,
+// distributed-trace ids: models.IsVolatileResponseHeader), as the HTTP
+// matcher's option of the same name does for an HTTP answer's headers.
+// Presence is still asserted: one only one side carries stays a difference.
+// Off unless the caller asks.
+func WithAutoHeaderNoise(enabled bool) MatchOption {
+	return func(o *matchOptions) { o.autoHeaderNoise = enabled }
+}
+
+// WithEnvRewrites supplies admission-rewritten environment variable pairs for
+// auto-replay gRPC response matching via the enterprise envrewrite hook. Never
+// set outside auto-replay.
+func WithEnvRewrites(rewrites []models.EnvRewrite) MatchOption {
+	return func(o *matchOptions) {
+		if len(rewrites) > 0 {
+			o.envRewrites = rewrites
+		}
+	}
+}
+
+// WithNoiseGuards names the body fields noise written by field name holds to
+// value patterns, by field-number path (models.BodyResult.NoiseGuards). The
+// replay reads them with the schema; the comparison itself does not use
+// them: a translated entry is on the test case already, and one left
+// untranslated (Unapplied) holds nothing.
+//
+// Given, it also says the names were read with a schema: with none, a body
+// noise entry with patterns that names a field by name is unplaced
+// (models.BodyResult.UnplacedNoise).
+func WithNoiseGuards(guards map[string]models.NoiseGuard) MatchOption {
+	return func(o *matchOptions) { o.noiseGuards, o.namesPlaced = guards, true }
 }
 
 // WithoutPassLine says the caller has already failed the test case on its
@@ -95,6 +224,10 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 	// Local variables to track overall match status
 	differences := make(map[string]grpcDiff)
 
+	// The HeadersResult row of each header difference key, so noise that
+	// excuses a header marks its row matched; headers are graded after noise.
+	headerRows := map[string]int{}
+
 	// Only compare :status in pseudo headers
 	if expectedStatus, ok := expectedResp.Headers.PseudoHeaders[":status"]; ok {
 		actualStatus, exists := actualResp.Headers.PseudoHeaders[":status"]
@@ -133,6 +266,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 			}
 		}
 
+		headerRows["headers.pseudo_headers.:status"] = len(result.HeadersResult)
 		result.HeadersResult = append(result.HeadersResult, headerResult)
 	}
 
@@ -158,8 +292,6 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 				missing:  true,
 			}
 			headerResult.Normal = false
-			currentRisk = models.High
-			currentCategories = append(currentCategories, models.HeaderChanged)
 		} else {
 			headerResult.Actual.Value = []string{actualContentType}
 
@@ -187,11 +319,31 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 					Actual:   actualContentType,
 					Message:  "content-type header value mismatch",
 				}
-				currentRisk = models.High
-				currentCategories = append(currentCategories, models.HeaderChanged)
 			}
 		}
+		headerRows["headers.ordinary_headers.content-type"] = len(result.HeadersResult)
 		result.HeadersResult = append(result.HeadersResult, headerResult)
+	}
+
+	// The rest of the answer's metadata, as an HTTP answer's headers are
+	// compared: every custom header and trailer the recording carries, and
+	// grpc-message, the status message. A Trailers-Only recording (one header
+	// block that ended the call, grpc-status in it) has no headers apart from
+	// its trailers: grpc-go hands that block to its caller as the trailers,
+	// so it is compared there, once.
+	//
+	// A recording with no grpc-status anywhere lost its trailers to the
+	// recorder (keploy before v3.6.148 did, for trailers split across
+	// CONTINUATION frames): what the answer's trailers carry has nothing to
+	// be compared with, so only its status is (below).
+	trailerRows := map[string]int{}
+	expectedTrailers := expectedResp.TrailersAsRead().OrdinaryHeaders
+	if _, trailersOnly := expectedResp.Headers.OrdinaryHeaders["grpc-status"]; !trailersOnly {
+		compareMetadata(false, expectedResp.Headers.OrdinaryHeaders, actualResp.Headers.OrdinaryHeaders, differences, &result.HeadersResult, headerRows)
+	}
+	if _, kept := expectedTrailers["grpc-status"]; kept {
+		compareMetadata(true, expectedTrailers, actualResp.Trailers.OrdinaryHeaders, differences, &result.TrailerResult, trailerRows)
+		compareStatusMessage(expectedTrailers, actualResp.Trailers.OrdinaryHeaders, differences, &result.TrailerResult, trailerRows)
 	}
 
 	// Handle noise configuration first - needed for JSON comparison
@@ -228,6 +380,9 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 	// and calling that a match means a server returning 3 of 5 recorded
 	// messages passes — strictly worse than not supporting streams, because
 	// the user now believes streams are covered.
+	// The BodyResult row of each body difference key, so noise that excuses
+	// a key marks its row matched.
+	bodyRows := map[string]int{}
 	if len(expMsgs) != len(actMsgs) {
 		differences["body.message_count"] = grpcDiff{
 			Expected: fmt.Sprintf("%d", len(expMsgs)),
@@ -235,14 +390,14 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 			Message:  "gRPC message count mismatch",
 			number:   true,
 		}
+		bodyRows["body.message_count"] = len(result.BodyResult)
 		result.BodyResult = append(result.BodyResult, models.BodyResult{
 			Normal:   false,
 			Type:     models.GrpcLength,
-			Expected: fmt.Sprintf("%d message(s)", len(expMsgs)),
-			Actual:   fmt.Sprintf("%d message(s)", len(actMsgs)),
+			Expected: fmt.Sprintf("%d"+messageCountUnit, len(expMsgs)),
+			Actual:   fmt.Sprintf("%d"+messageCountUnit, len(actMsgs)),
 		})
-		currentRisk = models.High
-		currentCategories = append(currentCategories, models.SchemaBroken)
+		// Graded below, once noise has had its say.
 	}
 
 	// Keys stay UNPREFIXED while both sides carry a single message, which is
@@ -257,36 +412,34 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 		compareCount = len(actMsgs)
 	}
 
-	// Carried out for the failure assessment below: the FIRST message that
-	// differs, which is the one the user needs to look at.
-	decodedDataNormal := true
-	expectedDecodedData := ""
-	actualDecodedData := ""
+	// Carried out for the diff shown: the FIRST message whose difference
+	// noise leaves standing, which is the one the user needs to look at
+	// (chosen after noise).
 	var jsonComparisonResult matcher.JSONComparisonResult
-	// reorderedOnly: every message that differs differs only in a repeated
-	// field's order, and the stream has as many messages as recorded. One
-	// message with a real change makes the body a real change, whichever
-	// message differed first.
-	reorderedOnly := len(expMsgs) == len(actMsgs)
 
+	cmps := make([]msgComparison, 0, compareCount)
 	for msgIdx := 0; msgIdx < compareCount; msgIdx++ {
 		cmp := compareGrpcMessage(msgIdx, indexed, expMsgs[msgIdx], actMsgs[msgIdx],
-			differences, result, bodyNoise, ignoreOrdering, logger)
-		if !cmp.decodedNormal && !cmp.reorderedOnly {
-			reorderedOnly = false
+			differences, result, bodyNoise, ignoreOrdering, canonOrder{unordered: mo.unordered, packed: mo.packed}, mo.warnOnce, logger)
+		for k, i := range cmp.rows {
+			bodyRows[k] = i
 		}
-		if !cmp.decodedNormal && decodedDataNormal {
-			// first mismatch wins
-			decodedDataNormal = false
-			expectedDecodedData = cmp.expected
-			actualDecodedData = cmp.actual
-			jsonComparisonResult = cmp.json
-		}
+		cmps = append(cmps, cmp)
 	}
-	if decodedDataNormal && compareCount > 0 {
-		// Nothing differed; surface message 0 for the report's benefit.
-		expectedDecodedData = expMsgs[0].DecodedData
-		actualDecodedData = actMsgs[0].DecodedData
+	// Each message's row carries the fields pattern noise held it to, for a
+	// learner (models.BodyResult.NoiseGuards).
+	guards := noiseGuards(bodyNoise, tc.Noise, mo.noiseGuards)
+	var unplaced []string
+	if !mo.namesPlaced {
+		unplaced = unplacedNoise(tc.Noise)
+	}
+	if guards != nil || unplaced != nil {
+		for i := range result.BodyResult {
+			if result.BodyResult[i].Type == models.GrpcData {
+				result.BodyResult[i].NoiseGuards = guards
+				result.BodyResult[i].UnplacedNoise = unplaced
+			}
+		}
 	}
 
 	// Apply noise configuration to ignore specified differences. An entry
@@ -298,6 +451,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 	var (
 		patternWhys           []string
 		keptHeader, keptField bool // a header, a body field a pattern kept
+		keptPaths             = map[string]bool{}
 	)
 	for path, diff := range differences {
 		field, pats, found := grpcNoiseEntry(path, bodyNoise, headerNoise)
@@ -306,7 +460,8 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 		}
 		if why := grpcPatternWhy(field, pats, diff); why != "" {
 			patternWhys = append(patternWhys, why)
-			if strings.HasPrefix(path, "headers.") {
+			keptPaths[path] = true
+			if strings.HasPrefix(path, "headers.") || strings.HasPrefix(path, "trailers.") {
 				keptHeader = true
 			} else {
 				keptField = true
@@ -314,8 +469,213 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 			continue
 		}
 		delete(differences, path)
+		// Excused: its row reads as matched, as an excused HTTP body's does,
+		// so a reader of the rows never takes it for the difference that failed.
+		if i, ok := bodyRows[path]; ok {
+			result.BodyResult[i].Normal = true
+		}
+		if i, ok := headerRows[path]; ok {
+			result.HeadersResult[i].Normal = true
+		}
+		if i, ok := trailerRows[path]; ok {
+			result.TrailerResult[i].Normal = true
+		}
 	}
 	sort.Strings(patternWhys)
+
+	// A value the server mints fresh on every call (the date, a request or
+	// trace id) is forgiven, as the HTTP matcher forgives it
+	// (WithAutoHeaderNoise): only a value that differs on both sides, never
+	// one only one side carries, and never one the user's own pattern kept.
+	if mo.autoHeaderNoise {
+		for path, diff := range differences {
+			if !isMetadataDiffKey(path) || keptPaths[path] || diff.missing {
+				continue
+			}
+			name, ok := grpcMetadataName(path)
+			if !ok {
+				continue
+			}
+			row, inRow := headerRows[path], true
+			rows := result.HeadersResult
+			if strings.HasPrefix(path, "trailers.") {
+				row, inRow = trailerRows[path]
+				rows = result.TrailerResult
+			}
+			if !inRow || rows[row].Expected.Value == nil || rows[row].Actual.Value == nil || !models.IsVolatileResponseHeader(name) {
+				continue
+			}
+			delete(differences, path)
+			rows[row].Normal = true
+		}
+	}
+
+	if len(mo.envRewrites) > 0 && len(differences) > 0 {
+		var grpcDiffs []envrewrite.GRPCResponseDiff
+		for path, diff := range differences {
+			if keptPaths[path] {
+				continue
+			}
+			switch {
+			case isMetadataDiffKey(path):
+				var (
+					name   string
+					prefix string
+					row    int
+					inRow  bool
+					rows   []models.HeaderResult
+				)
+				if cut, ok := strings.CutPrefix(path, "trailers."); ok {
+					name, prefix = cut, "trailer."
+					row, inRow = trailerRows[path]
+					rows = result.TrailerResult
+				} else if cut, ok := strings.CutPrefix(path, "headers.ordinary_headers."); ok {
+					name, prefix = cut, "header."
+					row, inRow = headerRows[path]
+					rows = result.HeadersResult
+				} else {
+					continue
+				}
+				// Never excuse a protected header/trailer or an unexpected
+				// header/trailer absent from the recording.
+				if models.IsProtectedHeader(name) || !inRow || rows[row].Expected.Value == nil {
+					continue
+				}
+				grpcDiffs = append(grpcDiffs, envrewrite.GRPCResponseDiff{
+					Key:      path,
+					Field:    prefix + name,
+					Expected: diff.Expected,
+					Actual:   diff.Actual,
+					Missing:  diff.missing,
+				})
+			case strings.HasPrefix(path, "body.") && strings.HasSuffix(path, "decoded_data"):
+				d := envrewrite.GRPCResponseDiff{
+					Key:       path,
+					Field:     "body",
+					Expected:  diff.Expected,
+					Actual:    diff.Actual,
+					BodyNoise: bodyNoise,
+				}
+				if mo.decode != nil {
+					if ej, aj, ok := mo.decode(diff.Expected, diff.Actual); ok {
+						d.ExpJSON = ej
+						d.ActJSON = aj
+					}
+				}
+				grpcDiffs = append(grpcDiffs, d)
+			}
+		}
+		protectedHeaders := snapshotProtectedGRPCHeaderRows(result.HeadersResult)
+		protectedTrailers := snapshotProtectedGRPCHeaderRows(result.TrailerResult)
+		for _, path := range envrewrite.ApplyGRPCResponse(result, grpcDiffs, ignoreOrdering, mo.envRewrites) {
+			if isProtectedGRPCMetadataPath(path) {
+				continue
+			}
+			delete(differences, path)
+			if i, ok := bodyRows[path]; ok && i < len(result.BodyResult) {
+				result.BodyResult[i].Normal = true
+			}
+			if i, ok := headerRows[path]; ok && i < len(result.HeadersResult) {
+				result.HeadersResult[i].Normal = true
+			}
+			if i, ok := trailerRows[path]; ok && i < len(result.TrailerResult) {
+				result.TrailerResult[i].Normal = true
+			}
+		}
+		result.HeadersResult = restoreProtectedGRPCHeaderRows(result.HeadersResult, protectedHeaders)
+		result.TrailerResult = restoreProtectedGRPCHeaderRows(result.TrailerResult, protectedTrailers)
+		if len(result.EnvNoise) > 0 {
+			kept := result.EnvNoise[:0]
+			for _, hit := range result.EnvNoise {
+				if isProtectedGRPCEnvNoiseField(hit.Field) {
+					continue
+				}
+				kept = append(kept, hit)
+			}
+			if len(kept) == 0 {
+				result.EnvNoise = nil
+			} else {
+				result.EnvNoise = kept
+			}
+		}
+	}
+
+	// A content-type noise left standing is a changed header: the body may
+	// no longer be the protobuf the call returns.
+	if _, kept := differences["headers.ordinary_headers.content-type"]; kept {
+		currentRisk = models.High
+		currentCategories = append(currentCategories, models.HeaderChanged)
+	}
+
+	// A message whose data noise excused excuses its length too: the length
+	// follows the data, as it is forgiven when the data are identical. Never
+	// a length the user's own pattern kept: that is theirs to say.
+	for _, c := range cmps {
+		if _, kept := differences[c.dataKey]; kept || c.decodedNormal || keptPaths[c.lengthKey] {
+			continue
+		}
+		if _, ok := differences[c.lengthKey]; ok {
+			delete(differences, c.lengthKey)
+			if i, ok := bodyRows[c.lengthKey]; ok {
+				result.BodyResult[i].Normal = true
+			}
+		}
+	}
+
+	// Only a body difference noise left standing is graded: a message count
+	// or a message it excused is no part of the failure. The message graded
+	// is the first whose difference stands.
+	_, countKept := differences["body.message_count"]
+	if countKept {
+		currentRisk = models.High
+		currentCategories = append(currentCategories, models.SchemaBroken)
+	}
+	// A compression flag that differs, the user's pattern aside (graded with
+	// the patterns below): graded once the body is, as a pattern-kept one.
+	compressionStands := false
+	for path := range differences {
+		if strings.HasPrefix(path, "body.") && strings.HasSuffix(path, "compression_flag") && !keptPaths[path] {
+			compressionStands = true
+			break
+		}
+	}
+	// The HTTP/2 :status (a proxy's answer, not the service's grpc-status)
+	// that differs, the user's pattern aside (graded with the patterns below):
+	// a changed header, never a failure with no grade.
+	if _, kept := differences["headers.pseudo_headers.:status"]; kept && !keptPaths["headers.pseudo_headers.:status"] {
+		currentRisk = matcher.MaxRisk(currentRisk, models.Medium)
+		currentCategories = append(currentCategories, models.HeaderChanged)
+	}
+	// A custom header or trailer, or grpc-message, that differs, the user's
+	// pattern aside (graded with the patterns below): a changed header, as
+	// the HTTP matcher grades one.
+	for path := range differences {
+		if isMetadataDiffKey(path) && !keptPaths[path] {
+			currentRisk = matcher.MaxRisk(currentRisk, models.Medium)
+			currentCategories = append(currentCategories, models.HeaderChanged)
+			break
+		}
+	}
+	// reorderedOnly: every message whose difference stands differs only in a
+	// repeated field's order, and the stream has as many messages as
+	// recorded (or noise excused the count). One message with a real change
+	// makes the body a real change, whichever message differed first.
+	decodedDataNormal := true
+	reorderedOnly := !countKept
+	var standing [][2]string // each message whose difference stands, as compared
+	for _, c := range cmps {
+		if _, kept := differences[c.dataKey]; !kept {
+			continue
+		}
+		standing = append(standing, [2]string{c.expected, c.actual})
+		if !c.reorderedOnly {
+			reorderedOnly = false
+		}
+		if decodedDataNormal {
+			decodedDataNormal = false
+			jsonComparisonResult = c.json
+		}
+	}
 
 	// Compare grpc-status trailer — this is the canonical gRPC status code.
 	// HTTP/2 :status (always 200 for gRPC) is transport framing and must not
@@ -417,6 +777,9 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 						// Any other body differences
 						logDiffs.PushBodyDiff(diff.Expected, diff.Actual, bodyNoise)
 					}
+				} else if isMetadataDiffKey(path) {
+					// A custom trailer, or grpc-message.
+					logDiffs.PushHeaderDiff(diff.Expected, diff.Actual, path, headerNoise)
 				} else if strings.HasPrefix(path, "trailers.") && provenswitch.On() {
 					// Under the proven switch a test that fails on its
 					// grpc-status alone shows it, not an empty diff.
@@ -459,33 +822,37 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 
 	var bodyAssessment *models.FailureAssessment
 	if !decodedDataNormal {
-		if json.Valid([]byte(expectedDecodedData)) && json.Valid([]byte(actualDecodedData)) {
-			if assess, err := matcher.ComputeFailureAssessmentJSON(expectedDecodedData, actualDecodedData, bodyNoise, ignoreOrdering); err == nil && assess != nil {
-				currentRisk = matcher.MaxRisk(currentRisk, assess.Risk)
-				currentCategories = append(currentCategories, assess.Category...)
-				bodyAssessment = assess
-			} else {
+		// Every message whose difference stands is graded, the worst
+		// kept, so a stream's later message that broke the schema is not
+		// hidden behind a first that changed a value.
+		var assessed []*models.FailureAssessment
+		for i, m := range standing {
+			assess, cats := gradeMessageBody(m[0], m[1], reorderedOnly, mo.decode, bodyNoise, ignoreOrdering)
+			currentCategories = append(currentCategories, cats...)
+			if assess == nil {
 				currentRisk = models.High
-				currentCategories = append(currentCategories, models.InternalFailure)
+				if len(standing) > 1 {
+					// Said in the stream's assessment, which must not read
+					// as better than the result it belongs to.
+					assessed = append(assessed, &models.FailureAssessment{Risk: models.High, Category: cats,
+						Reasons: []string{fmt.Sprintf("Message %d could not be read field by field.", i+1)}})
+				}
+				continue
 			}
-		} else if reorderedOnly {
-			// Only a repeated field's order differs (protoscope, under the
-			// proven switch): the schema and the values are the recorded
-			// ones, as a reordered JSON array is graded. The reason, with
-			// the proto-files way out for a map, is persisted with the
-			// result, so the report and JUnit say it, not only the console.
-			currentRisk = matcher.MaxRisk(currentRisk, models.Medium)
-			currentCategories = append(currentCategories, models.SchemaUnchanged)
-			bodyAssessment = &models.FailureAssessment{
-				Category: []models.FailureCategory{models.SchemaUnchanged},
-				Risk:     models.Medium,
-				Reasons:  []string{reorderedRepeatedMessage},
-			}
-		} else {
-			// non-JSON payload mismatch → Broken
-			currentRisk = models.High
-			currentCategories = append(currentCategories, models.SchemaBroken)
+			currentRisk = matcher.MaxRisk(currentRisk, assess.Risk)
+			assessed = append(assessed, assess)
 		}
+		// A lone message no reading graded has no assessment, as before.
+		if len(assessed) > 0 {
+			bodyAssessment = mergeAssessments(assessed)
+		}
+	}
+
+	// A compression flag that stands, nothing else grading the body, is a
+	// changed value under an unchanged schema.
+	if compressionStands && len(currentCategories) == 0 {
+		currentRisk = matcher.MaxRisk(currentRisk, models.Medium)
+		currentCategories = append(currentCategories, models.SchemaUnchanged)
 	}
 
 	// A field a pattern kept is a changed value, graded at least Medium as
@@ -513,6 +880,7 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 			uniqueCategories = append(uniqueCategories, cat)
 		}
 	}
+	uniqueCategories = worstSchemaCategory(uniqueCategories)
 
 	// Why a field a pattern-guarded entry names is compared is kept with the
 	// result, so the report says it, not only the console.
@@ -530,6 +898,13 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 	}
 
 	return matched, result
+}
+
+// PrintPassLine prints the line a passing gRPC test case gets, to out (none
+// when out is nil, as WithConsole's): for a caller that decides the pass
+// itself (the replay's additive auto-pass).
+func PrintPassLine(tc *models.TestCase, logger *zap.Logger, out io.Writer) {
+	printPassLine(tc, logger, matchOptions{console: out}.out())
 }
 
 func printPassLine(tc *models.TestCase, logger *zap.Logger, out io.Writer) {
@@ -656,12 +1031,50 @@ func grpcNoiseEntry(path string, bodyNoise, headerNoise map[string][]string) (st
 		}
 		pats, found := bodyNoise[strings.Join(fields, ".")]
 		return path, pats, found
-	case "headers":
-		name := pathParts[len(pathParts)-1]
-		pats, found := headerNoise[name]
+	case "headers", "trailers":
+		// A trailer is metadata as a header is: one noise entry,
+		// header.<name>, excuses the name in either block. (grpc-status is
+		// compared after noise is applied, so no entry reaches it.)
+		// Resolved as the HTTP matcher resolves a header's entry
+		// (CompareHeaders: matcher.SubstringKeyMatch), so one global header
+		// entry names the same headers on an HTTP and a gRPC answer.
+		name, ok := grpcMetadataName(path)
+		if !ok {
+			return "", nil, false
+		}
+		pats, found := matcher.SubstringKeyMatch(name, headerNoise)
+		if !found {
+			// The whole-section entry (noise header: [] or "*") excuses every
+			// header, as the HTTP matcher's does.
+			if _, all := headerNoise["header"]; all {
+				return "header." + name, nil, true
+			}
+		}
 		return "header." + name, pats, found
 	}
 	return "", nil, false
+}
+
+// grpcMetadataName extracts the full metadata key name from a gRPC difference
+// path by stripping its exact block prefix rather than taking the last dot
+// segment, so dotted metadata names are preserved intact.
+func grpcMetadataName(path string) (string, bool) {
+	switch {
+	case strings.HasPrefix(path, "headers.ordinary_headers."):
+		name := strings.TrimPrefix(path, "headers.ordinary_headers.")
+		return name, name != ""
+	case strings.HasPrefix(path, "headers.pseudo_headers."):
+		name := strings.TrimPrefix(path, "headers.pseudo_headers.")
+		return name, name != ""
+	case strings.HasPrefix(path, "trailers."):
+		name := strings.TrimPrefix(path, "trailers.")
+		return name, name != ""
+	case strings.HasPrefix(path, "headers."):
+		name := strings.TrimPrefix(path, "headers.")
+		return name, name != ""
+	default:
+		return "", false
+	}
 }
 
 // grpcPatternWhy is why a noise entry with patterns does not excuse the
@@ -704,8 +1117,13 @@ type msgComparison struct {
 	actual        string
 	json          matcher.JSONComparisonResult
 	// reorderedOnly: the decoded data differs only in the order of a
-	// repeated field's elements (protoscope, under the proven switch).
+	// repeated field's elements (protoscope, with order kept).
 	reorderedOnly bool
+	// rows: the BodyResult row of each of this message's difference keys,
+	// so noise that excuses a key marks its row matched.
+	rows map[string]int // dataKey and lengthKey: this message's decoded_data and message_length
+	// difference keys.
+	dataKey, lengthKey string
 }
 
 // isAllDigits reports whether s is a non-empty run of ASCII digits, i.e. a
@@ -744,6 +1162,8 @@ func compareGrpcMessage(
 	result *models.Result,
 	bodyNoise map[string][]string,
 	ignoreOrdering bool,
+	ord canonOrder,
+	warnOnce func(key string) bool,
 	logger *zap.Logger,
 ) msgComparison {
 	key := func(field string) string {
@@ -752,6 +1172,8 @@ func compareGrpcMessage(
 		}
 		return fmt.Sprintf("body.%d.%s", msgIdx, field)
 	}
+
+	rows := map[string]int{}
 
 	// Compare compression flag
 	compressionFlagNormal := expMsg.CompressionFlag == actMsg.CompressionFlag
@@ -763,6 +1185,7 @@ func compareGrpcMessage(
 			number:   true,
 		}
 	}
+	rows[key("compression_flag")] = len(result.BodyResult)
 	result.BodyResult = append(result.BodyResult, models.BodyResult{
 		Normal:   compressionFlagNormal,
 		Type:     models.GrpcCompression,
@@ -781,6 +1204,7 @@ func compareGrpcMessage(
 		}
 	}
 	lengthResultIdx := len(result.BodyResult)
+	rows[key("message_length")] = lengthResultIdx
 	result.BodyResult = append(result.BodyResult, models.BodyResult{
 		Normal:   messageLengthNormal,
 		Type:     models.GrpcLength,
@@ -831,17 +1255,29 @@ func compareGrpcMessage(
 		// Per-message only. Canonicalizing a whole stream would sort across
 		// message boundaries and let a reordered stream match.
 		//
-		// Under the proven switch a repeated field's elements are compared
-		// in order (CanonicalizeKeepingRepeatedOrder); a reorder alone is
-		// then said as one.
-		canonicalize := CanonicalizeTopLevelBlocks
-		if provenswitch.On() {
-			canonicalize = CanonicalizeKeepingRepeatedOrder
+		// Noise first: a field named by its field-number path (body:
+		// ["8.2.1"]) is taken out of both sides, so a timestamp or a
+		// generated id can be denoised without proto files -- the only way an
+		// in-cluster replay, which has none, ever can.
+		//
+		// Then order, as the user configured it (ignoreOrdering, already
+		// resolved: the proven switch always keeps it): different fields
+		// compare in any order, a repeated field's elements in order unless
+		// order is ignored. A reorder alone is then said as one.
+		keepOrder := !ignoreOrdering
+		var invalid []string
+		expectedDecodedData, invalid = stripProtoscopeNoise(expectedDecodedData, bodyNoise)
+		actualDecodedData, _ = stripProtoscopeNoise(actualDecodedData, bodyNoise)
+		if warnOnce == nil {
+			warnOnce = firstInvalidNoiseWarning
 		}
-		expCanon := canonicalize(expectedDecodedData)
-		actCanon := canonicalize(actualDecodedData)
+		if len(invalid) > 0 && msgIdx == 0 && warnOnce("invalid-noise\x00"+strings.Join(invalid, "\x00")) {
+			logger.Warn("these gRPC body noise entries have a pattern that does not compile, so they ignore nothing; fix the pattern",
+				zap.Strings("noise", invalid))
+		}
+		expCanon, actCanon := canonicalizePair(expectedDecodedData, actualDecodedData, keepOrder, ord)
 		decodedDataNormal = expCanon == actCanon
-		if !decodedDataNormal && provenswitch.On() && CanonicalizeTopLevelBlocks(expectedDecodedData) == CanonicalizeTopLevelBlocks(actualDecodedData) {
+		if !decodedDataNormal && keepOrder && CanonicalizeTopLevelBlocks(expectedDecodedData) == CanonicalizeTopLevelBlocks(actualDecodedData) {
 			decodedMessage = reorderedRepeatedMessage
 		}
 		expectedDecodedData = expCanon
@@ -856,6 +1292,7 @@ func compareGrpcMessage(
 			held:     &[2]string{expMsg.DecodedData, actMsg.DecodedData},
 		}
 	}
+	rows[key("decoded_data")] = len(result.BodyResult)
 	result.BodyResult = append(result.BodyResult, models.BodyResult{
 		Normal:   decodedDataNormal,
 		Type:     models.GrpcData,
@@ -882,8 +1319,111 @@ func compareGrpcMessage(
 		actual:        actualDecodedData,
 		json:          jsonComparisonResult,
 		reorderedOnly: decodedMessage == reorderedRepeatedMessage,
+		rows:          rows,
+		dataKey:       key("decoded_data"),
+		lengthKey:     key("message_length"),
 	}
 }
+
+// schemaScale orders the schema categories from least to most severe: a
+// response's schema is unchanged, added to, or broken -- one of them.
+var schemaScale = []models.FailureCategory{models.SchemaUnchanged, models.SchemaAdded, models.SchemaBroken}
+
+// worstSchemaCategory keeps the most severe schema category of cats and
+// every other category as it is: a stream short of a message (broken)
+// whose first standing message only changed a value (unchanged) is a broken
+// schema, never both.
+func worstSchemaCategory(cats []models.FailureCategory) []models.FailureCategory {
+	worst := -1
+	for _, c := range cats {
+		for i, sc := range schemaScale {
+			if c == sc && i > worst {
+				worst = i
+			}
+		}
+	}
+	if worst < 0 {
+		return cats
+	}
+	out := cats[:0:0]
+	for _, c := range cats {
+		keep := true
+		for i, sc := range schemaScale {
+			if c == sc && i != worst {
+				keep = false
+			}
+		}
+		if keep {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// gradeMessageBody grades one message's standing body difference: read with
+// a schema (decode, WithAssessmentDecoder) or as JSON, as a JSON difference
+// is; a reorder alone (reorderedOnly, every standing message's) as one;
+// protoscope no schema read, field by field (protoscopeAssessment). A nil
+// assessment is a High failure, its categories the reason: a broken schema
+// for a body with no field-by-field reading, an internal failure for JSON
+// that could not be graded.
+func gradeMessageBody(exp, act string, reorderedOnly bool, decode func(expected, actual string) (string, string, bool),
+	bodyNoise map[string][]string, ignoreOrdering bool) (*models.FailureAssessment, []models.FailureCategory) {
+	// A reorder alone keeps its own grading and reason below: decoded, it
+	// would read as a value change. A body holding a noise mark (a value its
+	// pattern allowed, stripNoisyBlocks) is not decoded: the schema would read
+	// the mark as the field's value (a 0, or a field of the wrong wire type),
+	// so it is graded by field number below, where the mark is what it is.
+	marked := strings.Contains(exp, noiseMark) || strings.Contains(act, noiseMark)
+	if decode != nil && !reorderedOnly && !marked && (!json.Valid([]byte(exp)) || !json.Valid([]byte(act))) {
+		if e, a, ok := decode(exp, act); ok {
+			exp, act = e, a
+		}
+	}
+	if json.Valid([]byte(exp)) && json.Valid([]byte(act)) {
+		assess, err := matcher.ComputeFailureAssessmentJSON(exp, act, bodyNoise, ignoreOrdering)
+		if err != nil || assess == nil {
+			return nil, []models.FailureCategory{models.InternalFailure}
+		}
+		if assess.Risk == models.None {
+			// The same fields and values, read with the schema, yet the
+			// bytes the comparison read differ: an encoding difference
+			// (field order in a list, packed or unpacked, a default written
+			// explicitly). It fails the test, so it is graded.
+			assess.Risk = models.Medium
+			if len(assess.Category) == 0 {
+				assess.Category = []models.FailureCategory{models.SchemaUnchanged}
+			}
+			assess.Reasons = append(assess.Reasons, encodingOnlyReason)
+		}
+		return assess, assess.Category
+	}
+	if reorderedOnly {
+		// Only a repeated field's order differs (protoscope, with order
+		// kept: test.ignoreOrdering off or the proven switch): the schema
+		// and the values are the recorded ones, as a reordered JSON array
+		// is graded. The reason, with how a map is compared as a map (the
+		// service's protos), is persisted with the result, so the report
+		// and JUnit say it, not only the console.
+		return &models.FailureAssessment{
+			Category: []models.FailureCategory{models.SchemaUnchanged},
+			Risk:     models.Medium,
+			Reasons:  []string{reorderedRepeatedMessage},
+		}, []models.FailureCategory{models.SchemaUnchanged}
+	}
+	// No schema read the bodies: their protoscope is graded field by field,
+	// by number and wire type, so a changed value is not taken for a broken
+	// schema.
+	if assess, ok := protoscopeAssessment(exp, act); ok {
+		return assess, assess.Category
+	}
+	// A body with no field-by-field reading → Broken
+	return nil, []models.FailureCategory{models.SchemaBroken}
+}
+
+// encodingOnlyReason: the bodies, read with the schema, carry the same
+// fields and values; the comparison of the recorded bytes saw them differ.
+const encodingOnlyReason = "the decoded fields are equal: the bodies differ only in how they are encoded"
 
 // useIndexedKeys reports whether difference keys should carry a message
 // index.
@@ -899,8 +1439,112 @@ func useIndexedKeys(expMsgs, actMsgs []models.GrpcLengthPrefixedMessage) bool {
 }
 
 // reorderedRepeatedMessage says a gRPC message's decoded data differs only in
-// the order of a repeated field's elements, which the proven switch compares
-// in order. Protoscope text carries no schema, so a map field's entries are
-// compared in order too: with proto files configured the message is compared
-// as JSON, where a map is an object.
-const reorderedRepeatedMessage = "decoded data mismatch: a repeated field's elements came back in another order (KEPLOY_PROVEN=1 compares them in order); if the field is a map, configure --proto-file or --proto-dir so it is compared as a map"
+// the order of a repeated field's elements, which are compared in order when
+// order is kept (test.ignoreOrdering off, or the proven switch). Protoscope
+// text carries no schema, so a map field's entries are compared in order too,
+// unless the run's protos (local or uploaded for the release) name the field
+// a map (WithUnorderedFields).
+const reorderedRepeatedMessage = "decoded data mismatch: a repeated field's elements came back in another order (test.ignoreOrdering is off, or KEPLOY_PROVEN=1, so they are compared in order); a map field is compared in any order when the run has the service's protos (--proto-file or --proto-dir, or uploaded for the release), which say which fields are maps"
+
+// invalidNoiseWarned remembers which invalid gRPC noise entries were already
+// reported, so a global entry is said once, not on every test case.
+var invalidNoiseWarned sync.Map
+
+func firstInvalidNoiseWarning(key string) bool {
+	_, seen := invalidNoiseWarned.LoadOrStore(key, true)
+	return !seen
+}
+
+func isProtectedGRPCMetadataPath(path string) bool {
+	switch {
+	case strings.HasPrefix(path, "headers.ordinary_headers."):
+		return models.IsProtectedHeader(strings.TrimPrefix(path, "headers.ordinary_headers."))
+	case strings.HasPrefix(path, "headers.pseudo_headers."):
+		return models.IsProtectedHeader(strings.TrimPrefix(path, "headers.pseudo_headers."))
+	case strings.HasPrefix(path, "trailers."):
+		return models.IsProtectedHeader(strings.TrimPrefix(path, "trailers."))
+	default:
+		return false
+	}
+}
+
+func isProtectedGRPCEnvNoiseField(field string) bool {
+	lower := strings.ToLower(strings.TrimSpace(field))
+	for _, prefix := range []string{"header.", "trailer."} {
+		if name, ok := strings.CutPrefix(lower, prefix); ok {
+			return models.IsProtectedHeader(name)
+		}
+	}
+	for _, prefix := range []string{"header[", "trailer["} {
+		if rest, ok := strings.CutPrefix(lower, prefix); ok {
+			if name, ok := strings.CutSuffix(rest, "]"); ok {
+				return models.IsProtectedHeader(name)
+			}
+		}
+	}
+	return false
+}
+
+type protectedGRPCHeaderSnapshot struct {
+	order []string
+	rows  map[string]models.HeaderResult
+}
+
+func cloneGRPCHeaderResult(hr models.HeaderResult) models.HeaderResult {
+	out := hr
+	if hr.Expected.Value != nil {
+		out.Expected.Value = append([]string(nil), hr.Expected.Value...)
+	}
+	if hr.Actual.Value != nil {
+		out.Actual.Value = append([]string(nil), hr.Actual.Value...)
+	}
+	return out
+}
+
+func grpcHeaderResultKeyLower(hr models.HeaderResult) string {
+	key := hr.Expected.Key
+	if key == "" {
+		key = hr.Actual.Key
+	}
+	return strings.ToLower(strings.TrimSpace(key))
+}
+
+func snapshotProtectedGRPCHeaderRows(rows []models.HeaderResult) protectedGRPCHeaderSnapshot {
+	var snap protectedGRPCHeaderSnapshot
+	for _, hr := range rows {
+		lk := grpcHeaderResultKeyLower(hr)
+		if lk == "" || !models.IsProtectedHeader(lk) {
+			continue
+		}
+		if snap.rows == nil {
+			snap.rows = make(map[string]models.HeaderResult)
+		}
+		if existing, exists := snap.rows[lk]; !exists {
+			snap.order = append(snap.order, lk)
+			snap.rows[lk] = cloneGRPCHeaderResult(hr)
+		} else if existing.Normal && !hr.Normal {
+			snap.rows[lk] = cloneGRPCHeaderResult(hr)
+		}
+	}
+	return snap
+}
+
+func restoreProtectedGRPCHeaderRows(rows []models.HeaderResult, snap protectedGRPCHeaderSnapshot) []models.HeaderResult {
+	if len(snap.rows) == 0 {
+		return rows
+	}
+	seen := make(map[string]bool, len(snap.rows))
+	for i := range rows {
+		lk := grpcHeaderResultKeyLower(rows[i])
+		if orig, ok := snap.rows[lk]; ok {
+			rows[i] = cloneGRPCHeaderResult(orig)
+			seen[lk] = true
+		}
+	}
+	for _, lk := range snap.order {
+		if !seen[lk] {
+			rows = append(rows, cloneGRPCHeaderResult(snap.rows[lk]))
+		}
+	}
+	return rows
+}

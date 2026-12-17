@@ -60,6 +60,9 @@ func carryKeyOf(m *models.Mock) carryKey {
 type carryOverPool struct {
 	mu    sync.Mutex
 	byKey map[carryKey]carryEntry
+	// byName indexes held carry-over entries by mock name in recorded order
+	// for O(1) lookup on both hits and misses.
+	byName map[string][]*models.Mock
 	// ordered holds the same mocks in recorded order, kept sorted on every
 	// insert and removal (binary search + shift), so a read is a copy.
 	ordered []*models.Mock
@@ -70,6 +73,11 @@ type carryOverPool struct {
 	// evicted records the names of carry-over mocks kept out by the byte cap
 	// so later miss reports can attribute an exact evicted mock ID.
 	evicted map[carryKey]string
+	// takenNames records mock names actually removed from this carry-over tier
+	// by take in the current staging epoch. Because only mocks satisfying
+	// models.IsCarryOver ever enter the tier, this tracks consumed carry-over
+	// mocks strictly at mock level (unlike kind-level MockState.CarryOver).
+	takenNames map[string]struct{}
 }
 
 const maxEvictedCarryMeta = 16384
@@ -82,7 +90,10 @@ type carryEntry struct {
 }
 
 func newCarryOverPool() *carryOverPool {
-	return &carryOverPool{byKey: make(map[carryKey]carryEntry)}
+	return &carryOverPool{
+		byKey:  make(map[carryKey]carryEntry),
+		byName: make(map[string][]*models.Mock),
+	}
 }
 
 // recordedBefore orders mocks as they were recorded: by request time, then
@@ -106,10 +117,12 @@ func (p *carryOverPool) reset() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.byKey = make(map[carryKey]carryEntry)
+	p.byName = make(map[string][]*models.Mock)
 	p.ordered = nil
 	p.bytes = 0
 	p.leftOut = 0
 	p.evicted = nil
+	p.takenNames = nil
 }
 
 // fileResult is what one filing did, for the revision bump and the cap log.
@@ -167,6 +180,15 @@ func (p *carryOverPool) file(candidates []*models.Mock, inTree map[carryKey]stru
 		// already; this keeps a future caller's mock from being stamped.
 		mk.MarkPooled()
 		p.byKey[k] = carryEntry{mk: mk, size: size}
+		if p.byName == nil {
+			p.byName = make(map[string][]*models.Mock)
+		}
+		list := p.byName[mk.Name]
+		j := sort.Search(len(list), func(j int) bool { return recordedBefore(mk, list[j]) })
+		list = append(list, nil)
+		copy(list[j+1:], list[j:])
+		list[j] = mk
+		p.byName[mk.Name] = list
 		p.bytes += size
 		i := sort.Search(len(p.ordered), func(i int) bool { return recordedBefore(mk, p.ordered[i]) })
 		p.ordered = append(p.ordered, nil)
@@ -195,17 +217,38 @@ func (p *carryOverPool) take(want models.Mock) (*models.Mock, bool) {
 		return nil, false
 	}
 	p.removeLocked(k, e)
+	if p.takenNames == nil {
+		p.takenNames = make(map[string]struct{})
+	}
+	p.takenNames[e.mk.Name] = struct{}{}
 	return e.mk, true
 }
 
-// removeLocked drops one held entry from both indexes. Caller holds mu.
+// removeLocked drops one held entry from all indexes. Caller holds mu.
 func (p *carryOverPool) removeLocked(k carryKey, e carryEntry) {
 	delete(p.byKey, k)
+	if list := p.byName[e.mk.Name]; len(list) > 0 {
+		for idx, m := range list {
+			if m == e.mk {
+				copy(list[idx:], list[idx+1:])
+				list[len(list)-1] = nil
+				list = list[:len(list)-1]
+				if len(list) == 0 {
+					delete(p.byName, e.mk.Name)
+				} else {
+					p.byName[e.mk.Name] = list
+				}
+				break
+			}
+		}
+	}
 	p.bytes -= e.size
 	i := sort.Search(len(p.ordered), func(i int) bool { return !recordedBefore(p.ordered[i], e.mk) })
 	for ; i < len(p.ordered); i++ {
 		if p.ordered[i] == e.mk {
-			p.ordered = append(p.ordered[:i], p.ordered[i+1:]...)
+			copy(p.ordered[i:], p.ordered[i+1:])
+			p.ordered[len(p.ordered)-1] = nil
+			p.ordered = p.ordered[:len(p.ordered)-1]
 			return
 		}
 	}
@@ -228,6 +271,36 @@ func (p *carryOverPool) size() (count, bytes int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.byKey), p.bytes
+}
+
+// lookupByName returns the earliest-recorded live carry-over mock with the
+// given name in O(1), or nil when absent.
+func (p *carryOverPool) lookupByName(name string) *models.Mock {
+	if name == "" {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if list := p.byName[name]; len(list) > 0 {
+		return list[0]
+	}
+	return nil
+}
+
+// hasOrTakenName reports whether the carry-over tier currently holds a mock
+// with the given name or already served one via take in the current staging
+// epoch.
+func (p *carryOverPool) hasOrTakenName(name string) bool {
+	if name == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.byName[name]) > 0 {
+		return true
+	}
+	_, taken := p.takenNames[name]
+	return taken
 }
 
 // matchEvicted returns the exact evicted mock ID from the carry-over tier when

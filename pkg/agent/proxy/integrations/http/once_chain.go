@@ -57,6 +57,18 @@ func (h *HTTP) chainNext(ctx context.Context, input *req, db integrations.MockMe
 	if !claimed {
 		return nil, err
 	}
+	if n.absent != nil {
+		if absentOK := n.absent.AbsentOK(m); absentOK != nil {
+			if keys := excusedAbsentHeadersForStrict(m, input.header, n.header, n.headerPats, absentOK); len(keys) > 0 {
+				n.absent.RecordServedAbsentExcused(m, keys)
+			}
+		}
+	}
+	if n.absentNames != nil {
+		if exc := excusedAbsentHeaderNamesForStrict(ctx, m, input.header, liveHost(input), n.header, n.headerPats, n.absentVerdictFor(m), n.absentNameOK(), n.effectiveAbsentBucket(ctx)); len(exc) > 0 {
+			n.absentNames.RecordExcusedAbsentHeaderNames(m, exc)
+		}
+	}
 	h.Logger.Info("a once series' chain answered a call: this connection made the series' earlier calls, so the series' next recording answered it ahead of any other recording of the call, the open test's own included",
 		zap.String("series", c.series), zap.String("mock", m.Name), zap.String("call", c.call), utils.PathTagField(c.tag), zap.Bool("the open test recorded this call too", owned()))
 	return served, nil

@@ -173,8 +173,8 @@ func TestEachDropIsSaidAndSampled(t *testing.T) {
 			m.dropOut(addMockTo("o", false), "", 0, string(MockDroppedOutputClosed))
 		}
 		warns := logs.FilterLevelExact(zapcore.WarnLevel).All()
-		if len(warns) != 2 || logs.FilterLevelExact(zapcore.DebugLevel).Len() != int(sendDropSampleRate)-2 || logs.FilterLevelExact(zapcore.ErrorLevel).Len() != 0 {
-			t.Fatalf("%d drops said %d at WARN, %d at Debug, %d at ERROR; want the first and the %dth at WARN, none at ERROR", sendDropSampleRate, len(warns), logs.FilterLevelExact(zapcore.DebugLevel).Len(), logs.FilterLevelExact(zapcore.ErrorLevel).Len(), sendDropSampleRate)
+		if len(warns) != 2 || logs.FilterLevelExact(zapcore.DebugLevel).Len() != 0 || logs.FilterLevelExact(zapcore.ErrorLevel).Len() != 0 {
+			t.Fatalf("%d drops said %d at WARN, %d at Debug, %d at ERROR; want the first and the %dth at WARN, none at Debug or ERROR", sendDropSampleRate, len(warns), logs.FilterLevelExact(zapcore.DebugLevel).Len(), logs.FilterLevelExact(zapcore.ErrorLevel).Len(), sendDropSampleRate)
 		}
 		for i, e := range warns {
 			if !strings.Contains(e.Message, "mock output had closed, or while none was set") || strings.Contains(e.Message, "overflow") {
@@ -183,6 +183,33 @@ func TestEachDropIsSaidAndSampled(t *testing.T) {
 			if strings.Contains(e.Message, "first such drop") != (i == 0) || strings.Contains(e.Message, "LOSSY") {
 				t.Fatalf("closed drop %d said %q; want the first called so, and none LOSSY: a call the app makes as the recording ends costs it nothing", i, e.Message)
 			}
+		}
+	})
+	t.Run("overflow unsampled silent at debug", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+		m := New(zap.New(core))
+		for i := uint64(1); i <= sendDropSampleRate; i++ {
+			m.dropOut(addMockTo("f", false), "", 0, string(MockDroppedOutputFull))
+		}
+		errs := logs.FilterLevelExact(zapcore.ErrorLevel).All()
+		if len(errs) != 2 || logs.FilterLevelExact(zapcore.DebugLevel).Len() != 0 || logs.Len() != 2 {
+			t.Fatalf("%d overflow drops said %d at ERROR, %d at Debug, %d total; want 2 sampled ERRORs and 0 Debug lines", sendDropSampleRate, len(errs), logs.FilterLevelExact(zapcore.DebugLevel).Len(), logs.Len())
+		}
+		if got := m.DropCount(); got != sendDropSampleRate {
+			t.Fatalf("DropCount() = %d, want %d", got, sendDropSampleRate)
+		}
+	})
+	t.Run("unread answer silent at debug", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+		m := New(zap.New(core))
+		unread := addMockTo("u", false)
+		unread.MarkUndelivered()
+		m.dropOut(unread, "", 0, string(MockDroppedOutputFull))
+		if logs.Len() != 0 {
+			t.Fatalf("unread answer drop wrote %d lines at Debug, want 0: %v", logs.Len(), logs.All())
+		}
+		if got := m.DropCount(); got != 1 {
+			t.Fatalf("DropCount() = %d, want 1", got)
 		}
 	})
 }
@@ -248,6 +275,32 @@ func TestPressureLettingGoOfATakenMockIsCountedAndSaid(t *testing.T) {
 		}
 		if namedDrop(logs, zapcore.WarnLevel, owed, MockDrop(heldLetGo)) {
 			t.Fatal("a mock owed to its window was said dropped")
+		}
+	})
+	t.Run("held_stale_cut_not_double_counted_in_pressure", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+		m := New(zap.New(core))
+		m.SetOutputChannel(make(chan *models.Mock, 4))
+		var onDrops int
+		m.OnDrop(func(*models.Mock) { onDrops++ })
+
+		staleHeld := addMockTo("held-stale", false)
+		m.mu.Lock()
+		m.holdLocked(heldMock{mock: staleHeld, why: droppedOutsideAnyWindow})
+		m.mu.Unlock()
+
+		_, _, addedBefore, _ := m.GetDropStats()
+		m.SetMemoryPressure(true)
+		m.SetMemoryPressure(false)
+
+		if _, dropped, added, _ := m.GetDropStats(); dropped != 0 || added != addedBefore {
+			t.Fatalf("held stale cut under pressure double-counted: pressureDropped=%d added=%d (was %d); want 0 and unchanged", dropped, added, addedBefore)
+		}
+		if onDrops != 1 || m.cutDrops.Load() != 1 {
+			t.Fatalf("held stale cut under pressure: onDrops=%d cutDrops=%d, want 1 and 1", onDrops, m.cutDrops.Load())
+		}
+		if namedDrop(logs, zapcore.WarnLevel, staleHeld, MockDrop(heldLetGo)) {
+			t.Fatal("held stale cut routed to heldCut was also reported via reportPressureDrop")
 		}
 	})
 }
